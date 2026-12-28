@@ -33,11 +33,14 @@ if ($Arch -eq 'x64') {
 } else {
     tar.exe -xf $archive -C $env:RUNNER_TEMP
 }
+# Use the runner's CMake and its Windows trust store. WinLibs bundles a
+# different CMake without a CA bundle for HTTPS FetchContent downloads.
+$cmake = (Get-Command cmake.exe -CommandType Application | Select-Object -First 1).Source
 $env:PATH = "$bin;$env:PATH"
 $bin = $bin.Replace('\', '/')
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release @(
+& $cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release @(
     "-DCMAKE_C_COMPILER=$bin/$cc"
     "-DCMAKE_RC_COMPILER=$bin/$rc"
     "-DCOLOR_PICKER_BUILD_TESTS=$tests"
 )
-cmake --build build --parallel 4 --target @targets
+& $cmake --build build --parallel 4 --target @targets
