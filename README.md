@@ -6,7 +6,7 @@
 
 <p align="center">
   A lightweight, native screen color picker for Windows.<br>
-  <b>Single EXE · No Installation · x64 and ARM64</b>
+  <b>Single EXE · No Installation · x64 320.5 KiB · ARM64 280.5 KiB</b>
 </p>
 
 <p align="center">

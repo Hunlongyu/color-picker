@@ -6,7 +6,7 @@
 
 <p align="center">
   轻量、纯粹的 Windows 桌面取色工具。<br>
-  <b>单文件 · 免安装即用 · 支持 x64 和 ARM64</b>
+  <b>单文件 · 免安装即用 · x64 320.5 KiB · ARM64 280.5 KiB</b>
 </p>
 
 <p align="center">
