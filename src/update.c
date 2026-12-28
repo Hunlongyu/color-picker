@@ -1,14 +1,15 @@
 #include "app.h"
 #include "update_restart.h"
 #include "update_verify.h"
+#include "au_internal.h"
 #include <process.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include <win_autoupdate.h>
 
 /* UI owns the state machine; workers publish progress through atomics/messages. */
+static const char asset_name[] = PICKER_ASSET_NAME;
 static UpdateInfo info;
 static struct {
     au_ctx_t *ctx;
@@ -22,6 +23,16 @@ static struct {
 } job;
 
 const UpdateInfo *update_info(void) { return &info; }
+/* The plain-text viewer only needs the changes, not GitHub's download badges. */
+static char *release_text(char *body) {
+    static const char heading[] = "### 本次更新";
+    char *table = body ? strstr(body, "### 快捷下载") : NULL;
+    char *changes = table ? strstr(table, heading) : NULL;
+    if (!changes) return body;
+    changes += sizeof(heading) - 1;
+    changes += strspn(changes, "\r\n");
+    return *changes ? changes : body;
+}
 bool update_busy(void) { return job.thread != NULL; }
 bool update_has_notice(void) { return info.phase == UPDATE_READY; }
 bool update_can_view(void) { return job.asset != NULL || update_busy(); }
@@ -43,29 +54,21 @@ static void record_check(void) {
     WritePrivateProfileStringW(L"settings", L"lastUpdateCheck", stamp, app.ini);
 }
 static void changed(void) {
-    panel_update_changed();
+    panel_refresh_controls();
     tray_update_changed();
-}
-static wchar_t *wide(const char *text) {
-    if (!text || !*text) return NULL;
-    int count = MultiByteToWideChar(CP_UTF8, 0, text, -1, NULL, 0);
-    wchar_t *out = count > 0 ? calloc((size_t)count, sizeof(wchar_t)) : NULL;
-    if (out) MultiByteToWideChar(CP_UTF8, 0, text, -1, out, count);
-    return out;
 }
 static void discard_package(void) {
     if (job.package[0]) {
-        wchar_t *path = wide(job.package);
+        wchar_t *path = au_utf8_to_wide(job.package);
         if (path) { DeleteFileW(path); free(path); }
         job.package[0] = 0;
     }
 }
-void update_destroy(void) {
+static void update_destroy(void) {
     if (job.thread) return;
     discard_package();
     au_release_free(job.release);
     au_destroy(job.ctx);
-    free(info.notes);
     ZeroMemory(&job, sizeof(job));
     ZeroMemory(&info, sizeof(info));
 }
@@ -83,10 +86,14 @@ static int progress(uint64_t total, uint64_t done, void *unused) {
     return 0;
 }
 void update_progress(void) {
-    if (info.phase == UPDATE_DOWNLOADING) {
-        info.percent = (int)InterlockedCompareExchange(&job.percent, 0, 0);
-        panel_update_changed();
-    }
+    if (info.phase != UPDATE_DOWNLOADING) return;
+    int percent = (int)InterlockedCompareExchange(&job.percent, 0, 0);
+    if (info.percent == percent) return;
+    /* Only the final verification step changes the status tooltip. */
+    bool status_changed = (info.percent == 99) != (percent == 99);
+    info.percent = percent;
+    if (status_changed) panel_refresh_controls();
+    else if (app.update_view) InvalidateRect(app.window, NULL, FALSE);
 }
 static unsigned __stdcall worker(void *unused) {
     (void)unused;
@@ -160,7 +167,7 @@ void start_update(bool manual) {
     job.background = !manual;
     const char *mirrors[] = {"{url}"};
     au_config_t cfg = {.owner = "Hunlongyu", .repo = "color-picker",
-        .current_version = APP_VERSION, .asset_pattern = "color-picker-x64.exe",
+        .current_version = APP_VERSION, .asset_pattern = asset_name,
         .mode = AU_MODE_EXE, .mirrors = mirrors, .mirror_count = 1,
         .timeout_ms = 10000, .on_progress = progress};
     job.ctx = au_create(&cfg);
@@ -215,7 +222,7 @@ const wchar_t *update_status(void) {
     static const wchar_t *const errors[] = {
         L"", L"更新参数无效", L"内存不足，请稍后重试", L"无法连接 GitHub，请检查网络",
         L"GitHub 请求失败，请稍后重试", L"GitHub 请求过于频繁，请稍后重试",
-        L"暂时没有可用的稳定版发布信息", L"发布中缺少 Windows x64 更新文件",
+        L"暂时没有可用的稳定版发布信息", L"发布中缺少当前架构的更新文件",
         L"文件读写失败，请检查目录权限", L"更新文件缺少校验值或 SHA-256 不匹配",
         L"无法解压更新文件", L"程序目录不可写", L"替换程序失败，请重试",
         L"无法启动新版本，请重试", L"已取消", L"更新状态异常，请重试"};
@@ -242,13 +249,13 @@ void update_finished(void) {
         if (job.result == AU_OK) info.percent = 100;
         else discard_package();
     } else if (job.result == AU_OK && au_compare_current(job.ctx, job.release) > 0) {
-        const au_asset_t *asset = au_pick_asset(job.release, "color-picker-x64.exe");
+        const au_asset_t *asset = au_pick_asset(job.release, asset_name);
         job.oversized = asset && asset->size > MAX_UPDATE_BYTES;
         job.result = check_update_asset(asset);
         if (job.result == AU_OK) {
             job.asset = asset;
             MultiByteToWideChar(CP_UTF8, 0, job.release->ver.raw, -1, info.version, ARRAYSIZE(info.version));
-            info.notes = wide(job.release->changelog);
+            info.notes = release_text(job.release->changelog);
             info.phase = UPDATE_AVAILABLE;
             if (silent_updates_enabled()) {
                 download(true);

@@ -1,0 +1,93 @@
+name: Windows Release
+run-name: Release ${{ inputs.tag || github.ref_name }}
+
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release version (vX.Y.Z)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Windows ${{ matrix.arch }}
+    if: github.event_name == 'push' || github.ref == 'refs/heads/main'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            os: windows-2025
+          - arch: arm64
+            os: windows-11-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build portable executable
+        shell: pwsh
+        run: |
+          if ($env:RELEASE_TAG -cnotmatch '^v(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}$') {
+            throw 'Expected vX.Y.Z'
+          }
+          ./.github/scripts/build-windows.ps1 -Arch ${{ matrix.arch }}
+      - name: Run picker, startup and offline update tests
+        if: matrix.arch == 'x64'
+        run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 240 -j 3 -R '^(picker|startup|update)-flow$'
+      - name: Verify native executable, settings and shutdown
+        shell: pwsh
+        run: |
+          ./.github/scripts/check-windows-build.ps1 -Path build/color-picker-${{ matrix.arch }}.exe -Arch ${{ matrix.arch }} -Version ($env:RELEASE_TAG.Substring(1))
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: color-picker-${{ matrix.arch }}
+          path: build/color-picker-${{ matrix.arch }}.exe
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: color-picker-*
+          merge-multiple: true
+          path: dist
+      - name: Publish verified binaries with versioned download links
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          awk -v tag="$RELEASE_TAG" '/^## / { if (found) exit; found=($2==tag); next } found {print}' CHANGELOG.md > notes.md
+          cd dist
+          sha256sum color-picker-x64.exe color-picker-arm64.exe > checksums.txt
+          for asset in color-picker-x64.exe color-picker-arm64.exe checksums.txt; do
+            grep -Fq "https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG/$asset)" ../notes.md || {
+              echo "::error::Missing $RELEASE_TAG link for $asset in CHANGELOG.md"
+              exit 1
+            }
+          done
+          gh release create "$RELEASE_TAG" color-picker-x64.exe color-picker-arm64.exe checksums.txt \
+            --target "$GITHUB_SHA" --title "Color Picker $RELEASE_TAG" --notes-file ../notes.md --latest

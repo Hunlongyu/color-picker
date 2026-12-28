@@ -120,6 +120,7 @@ bool load_settings(void) {
     wcscpy(name + 1, L"color-picker.ini");
     wcscpy(app.ini, exe);
     load_appearance();
+    app.close_to_tray = GetPrivateProfileIntW(L"settings", L"closeToTray", 0, exe) != 0;
     app.auto_update = GetPrivateProfileIntW(L"settings", L"autoUpdate", 1, exe) != 0;
     app.silent_update = GetPrivateProfileIntW(L"settings", L"silentUpdate", 1, exe) != 0;
     app.last_update_check = GetPrivateProfileIntW(L"settings", L"lastUpdateCheck", 0, exe);
@@ -152,16 +153,20 @@ bool load_settings(void) {
     return true;
 }
 
-static void persist(const wchar_t *section, const wchar_t *key, const wchar_t *value, bool report_error) {
-    if (!WritePrivateProfileStringW(section, key, value, app.ini) && report_error)
+static bool persist(const wchar_t *section, const wchar_t *key, const wchar_t *value, bool report_error) {
+    if (WritePrivateProfileStringW(section, key, value, app.ini))
+        return true;
+    if (report_error)
         MessageBoxW(
             app.window,
             tr(L"无法写入同目录的 color-picker.ini。", L"Could not write color-picker.ini beside the executable."),
             L"Color Picker", MB_ICONERROR);
+    return false;
 }
 void save_option(const wchar_t *key, const wchar_t *value) {
     persist(L"settings", key, value, true);
 }
+static bool history_save_failed;
 void save_history(bool report_error) {
     wchar_t list[HISTORY_MAX * 8 + 1] = L"", hex[96];
     for (int i = 0; i < app.count; i++) {
@@ -170,7 +175,7 @@ void save_history(bool report_error) {
             wcscat(list, L",");
         wcscat(list, hex);
     }
-    persist(L"history", L"colors", list, report_error);
+    history_save_failed = !persist(L"history", L"colors", list, report_error);
 }
 void refresh_value(void) {
     wchar_t text[96] = L"";
@@ -183,20 +188,26 @@ void remember_color(COLORREF c) {
     /* A pick can also commit a new format chosen with C. Apply its limit
        before reordering so the new color is always at the front. */
     int limit = panel_history_capacity();
+    bool trimmed = app.count > limit;
     app.count = min(app.count, limit);
     int i = 0;
     while (i < app.count && app.history[i] != c)
         i++;
-    int next_count = min(app.count + (i == app.count), limit);
-    panel_animate_history(i, next_count);
-    app.count = next_count;
-    memmove(app.history + 1, app.history, (size_t)min(i, next_count - 1) * sizeof(c));
-    app.history[0] = app.color = c;
+    bool reorder = !app.count || i != 0;
+    if (reorder) {
+        int next_count = min(app.count + (i == app.count), limit);
+        panel_animate_history(i, next_count);
+        app.count = next_count;
+        memmove(app.history + 1, app.history, (size_t)min(i, next_count - 1) * sizeof(c));
+        app.history[0] = c;
+    }
+    app.color = c;
     app.has_color = true;
     refresh_value();
     panel_refresh();
-    save_history(true);
     copy_value();
+    if (reorder || trimmed || history_save_failed)
+        save_history(true);
 }
 bool copy_text(const char *value) {
     int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value, -1, NULL, 0);

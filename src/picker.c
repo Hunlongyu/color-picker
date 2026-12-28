@@ -70,17 +70,16 @@ static RECT lens(void) {
     int r = (pick.cell * 9) / 2;
     return (RECT){pick.point.x - r, pick.point.y - r, pick.point.x + r + 1, pick.point.y + r + 1};
 }
-static RECT value_box(void) {
-    RECT box = lens();
+static RECT value_box(RECT lens_rect) {
     int w = pick.cell * 24, h = pick.cell * 3;
     POINT absolute = {pick.point.x + pick.desktop.left, pick.point.y + pick.desktop.top};
     MONITORINFO mon = {.cbSize = sizeof(mon)};
     GetMonitorInfoW(MonitorFromPoint(absolute, MONITOR_DEFAULTTONEAREST), &mon);
     OffsetRect(&mon.rcMonitor, -pick.desktop.left, -pick.desktop.top);
     int x = max(mon.rcMonitor.left, min(pick.point.x - w / 2, mon.rcMonitor.right - w));
-    int y = box.bottom + 3;
+    int y = lens_rect.bottom + 3;
     if (y + h > mon.rcMonitor.bottom)
-        y = box.top - h - 3;
+        y = lens_rect.top - h - 3;
     return (RECT){x, y, x + w, y + h};
 }
 static void request_frame(void) {
@@ -91,9 +90,9 @@ static void request_frame(void) {
     if (!pick.frame_queued)
         pick.frame_queued = PostMessageW(pick.window, MSG_PICKER_FRAME, 0, 0) != FALSE;
 }
-static void move_lens(int x, int y) {
-    POINT next = {max(0, min(pick.width - 1, x)), max(0, min(pick.height - 1, y))};
-    if (next.x == pick.point.x && next.y == pick.point.y) return;
+static void move_lens_to_cursor(void) {
+    POINT next;
+    if (!cursor_point(&next) || (next.x == pick.point.x && next.y == pick.point.y)) return;
     pick.point = next;
     request_frame();
 }
@@ -108,18 +107,20 @@ static void compose_frame(void) {
     HRGN circle = CreateEllipticRgn(r.left, r.top, r.left + 9 * c, r.top + 9 * c);
     int state = SaveDC(dc);
     ExtSelectClipRgn(dc, circle, RGN_AND);
-    HBRUSH brush = GetStockObject(DC_BRUSH);
     SelectObject(dc, GetStockObject(DC_PEN));
     SetDCPenColor(dc, RGB(130, 130, 130));
     /* Expand the cached 9x9 pixels in one operation. GetPixel would synchronize
        GDI for every cell; direct reads keep the rendering work off the window. */
     uint32_t samples[9 * 9];
-    for (int j = 0; j < 9; j++)
-        for (int i = 0; i < 9; i++) {
-            int x = max(0, min(pick.width - 1, pick.point.x + i - 4));
-            int y = max(0, min(pick.height - 1, pick.point.y + j - 4));
-            samples[j * 9 + i] = pick.pixels[(size_t)y * pick.width + x];
-        }
+    int columns[9];
+    for (int i = 0; i < 9; i++)
+        columns[i] = max(0, min(pick.width - 1, pick.point.x + i - 4));
+    for (int j = 0; j < 9; j++) {
+        int y = max(0, min(pick.height - 1, pick.point.y + j - 4));
+        const uint32_t *row = pick.pixels + (size_t)y * pick.width;
+        for (int i = 0; i < 9; i++)
+            samples[j * 9 + i] = row[columns[i]];
+    }
     BITMAPINFO info = {.bmiHeader = {.biSize = sizeof(BITMAPINFOHEADER), .biWidth = 9,
         .biHeight = -9, .biPlanes = 1, .biBitCount = 32, .biCompression = BI_RGB}};
     SetStretchBltMode(dc, COLORONCOLOR);
@@ -136,20 +137,17 @@ static void compose_frame(void) {
     RestoreDC(dc, state);
     DeleteObject(circle);
     if (pick.show_value) {
-        RECT box = value_box();
+        RECT box = value_box(r);
+        UnionRect(&pick.damage, &r, &box);
         wchar_t value[96];
         color_text(pixel_color(pick.point.x, pick.point.y), pick.format, value);
         SetDCBrushColor(dc, RGB(36, 36, 36));
-        FillRect(dc, &box, brush);
+        FillRect(dc, &box, GetStockObject(DC_BRUSH));
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, RGB(255, 255, 255));
         SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
         DrawTextW(dc, value, -1, &box, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
-    }
-    pick.damage = r;
-    if (pick.show_value) {
-        RECT box = value_box(); UnionRect(&pick.damage, &pick.damage, &box);
-    }
+    } else pick.damage = r;
     pick.dirty = false;
 }
 static void draw_picker(HWND hwnd) {
@@ -189,9 +187,8 @@ void picker_key(UINT key) {
     } else if (key >= VK_LEFT && key <= VK_DOWN) {
         POINT p;
         if (GetCursorPos(&p) &&
-            SetCursorPos(p.x + (key == VK_RIGHT) - (key == VK_LEFT), p.y + (key == VK_DOWN) - (key == VK_UP)) &&
-            cursor_point(&p))
-            move_lens(p.x, p.y);
+            SetCursorPos(p.x + (key == VK_RIGHT) - (key == VK_LEFT), p.y + (key == VK_DOWN) - (key == VK_UP)))
+            move_lens_to_cursor();
     }
 }
 static LRESULT CALLBACK picker_proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
@@ -213,11 +210,9 @@ static LRESULT CALLBACK picker_proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
     case WM_SETCURSOR:
         SetCursor(NULL);
         return TRUE;
-    case WM_MOUSEMOVE: {
-        POINT point;
-        if (pick.ready && cursor_point(&point)) move_lens(point.x, point.y);
+    case WM_MOUSEMOVE:
+        if (pick.ready) move_lens_to_cursor();
         return 0;
-    }
     case WM_LBUTTONUP:
         if (pick.ready)
             accept_color(GET_X_LPARAM(l), GET_Y_LPARAM(l));

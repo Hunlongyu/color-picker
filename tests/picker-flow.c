@@ -10,13 +10,14 @@
 App app;
 static POINT cursor;
 static COLORREF accepted;
-static int accepts, failures;
+static int accepts, failures, monitor_queries;
 static BOOL WINAPI test_cursor(LPPOINT p) { *p = cursor; return TRUE; }
 static BOOL WINAPI test_move(int x, int y) { cursor = (POINT){x, y}; return TRUE; }
 static HMONITOR WINAPI test_monitor(POINT p, DWORD flags) {
     (void)flags; return (HMONITOR)(INT_PTR)(p.x < 0 ? 1 : 2);
 }
 static BOOL WINAPI test_monitor_info(HMONITOR monitor, LPMONITORINFO info) {
+    monitor_queries++;
     int left = (INT_PTR)monitor == 1 ? -1920 : 0;
     info->rcMonitor = info->rcWork = (RECT){left, -1080, left + 1920, 1080}; return TRUE;
 }
@@ -124,11 +125,21 @@ int wmain(int argc, wchar_t **argv) {
     check(!pick.dirty && pick.point.x == 1200 && pick.point.y == 800, "frame follows newest cursor after queued input");
     check(GetPixel(pick.frame, 620, 420) == expected(620, 420), "previous lens area is restored without a trail");
     grid_check();
+    check(monitor_queries == 0, "the lens alone needs no monitor lookup");
     SendMessageW(pick.window, WM_KEYDOWN, 'C', 0); drain();
     check(pick.format == HSL && pick.show_value, "C still switches format and shows its label");
+    check(monitor_queries == 1, "one monitor lookup positions the label for both drawing and damage");
+    POINT label = {pick.point.x, lens().bottom + 4};
+    check(PtInRect(&pick.damage, label) && GetPixel(pick.frame, label.x, label.y) == RGB(36, 36, 36),
+          "the painted label belongs to the damaged area");
     SendMessageW(pick.window, WM_KEYDOWN, 'C', (LPARAM)1 << 30);
     check(pick.format == HSL, "held C does not cycle repeatedly");
     snapshot("picker-value.png");
+    set_point(-1, pick.height); drain();
+    check(pick.point.x == 0 && pick.point.y == pick.height - 1 && pick.damage.top < lens().top,
+          "outlying cursor clamps to the bottom left with the label above the lens");
+    check(GetPixel(pick.frame, label.x, label.y) == expected(label.x, label.y),
+          "moving the lens restores the old label area");
     POINT edge[] = {{0, 0}, {3839, 0}, {0, 2159}, {3839, 2159}, {1919, 500}, {1920, 500}};
     for (int i = 0; i < 6; i++) { set_point(edge[i].x, edge[i].y); drain(); grid_check(); }
     snapshot("picker-monitor-boundary.png");

@@ -15,13 +15,13 @@
 #include <stdio.h>
 #include <math.h>
 
-enum Hit { NONE, MENU, HOME, ISSUES, HIDE, QUIT, PICK, COPY, FORMAT, STATUS,
-           NOTICE, LANGUAGE, THEME, AUTO_UPDATE, SILENT_UPDATE, CHECK_UPDATE, UPDATE_ACTION, SHORTCUT, SWATCH };
-enum { TIMER_HISTORY = 0x4350, TIMER_CUI, HISTORY_DURATION_MS = 240, COPY_FEEDBACK_MS = 1000, MENU_HEIGHT = 278 };
-enum { HISTORY_MARGIN = 7, SWATCH_SIZE = 30 };
-enum { ROW_SIDE = 37, SELECT_INSETS = 44 };
+enum Hit { NONE, MENU, HOME, ISSUES, QUIT, PICK, FORMAT, STATUS, NOTICE, LANGUAGE, THEME,
+           CLOSE_TO_TRAY, AUTO_UPDATE, SILENT_UPDATE, CHECK_UPDATE, UPDATE_ACTION, SHORTCUT, SWATCH };
+enum { TIMER_HISTORY = 0x4350, TIMER_CUI, HISTORY_DURATION_MS = 240, COPY_FEEDBACK_MS = 1000 };
+enum { MENU_GAP = 6, MENU_SPACE = 208 };
+enum { GRIP_WIDTH = 20, BUTTON_SIZE = 30, ROW_Y = (PANEL_COMPACT_HEIGHT - BUTTON_SIZE) / 2,
+       SELECT_INSETS = 44, SELECT_MIN = 134, HISTORY_MARGIN = 8, HISTORY_Y = PANEL_COMPACT_HEIGHT };
 static const char *const format_names[FORMAT_COUNT] = {"HEX", "HSL", "RGB", "CMYK", "HWB"};
-enum HistoryAction { HISTORY_ADD, HISTORY_REORDER, HISTORY_REMOVE };
 typedef struct {
     cui_rect rect;
     cui_corners corners;
@@ -34,21 +34,25 @@ static struct {
     int icon_size;
     float main_text_shift_em;
     int format_widths[FORMAT_COUNT];
-    HWND tips;
-    int hover, pressed;
-    bool menu_extent, menu_pending, shortcut_dirty, shortcut_error, suppress_history;
+    HWND tips, menu;
+    cui_id menu_id;
+    RECT menu_source;
+    int bitmap_width, bitmap_height;
+    int region_width, region_height;
+    UINT region_dpi;
+    int hover;
+    bool menu_below, shortcut_dirty, shortcut_error, suppress_history;
     wchar_t surrogate;
     char value[96], shortcut[192];
-    char *notes, *clipboard;
+    char *clipboard;
     ULONGLONG last_frame, copied_until;
-    const wchar_t *shown_notes;
     cui_rect history_from[HISTORY_MAX];
     float history_alpha_from[HISTORY_MAX];
     RemovedSwatch history_removed[HISTORY_MAX];
     int history_removed_count;
     ULONGLONG history_started;
     float history_progress;
-    enum HistoryAction history_action;
+    bool history_reorder;
     unsigned char *pixels;
     size_t capacity;
 } panel = {.history_progress = 1.f};
@@ -58,7 +62,7 @@ static void activate(int hit);
 static void draw_labels(cui_ctx *ui);
 static void draw_controls(cui_ctx *ui);
 static void commit_shortcut(void);
-static void sync_geometry(void);
+static RECT sync_geometry(bool layout);
 static void close_popups(void);
 
 static char *utf8(const wchar_t *text) {
@@ -75,7 +79,6 @@ void panel_set_value(const wchar_t *text) {
         panel.copied_until = 0;
     }
 }
-const char *panel_value(void) { return panel.value; }
 static void control_name(int hit, char name[32]) {
     snprintf(name, 32, "control-%d", hit);
 }
@@ -89,7 +92,8 @@ static bool popup_active(void) {
     return false;
 }
 static void close_popups(void) {
-    panel.menu_pending = false;
+    if (panel.menu) ShowWindow(panel.menu, SW_HIDE);
+    panel.menu_below = false;
     if (!panel.ui) return;
     for (int i = 0; i < panel.ui->popup_count; i++) {
         panel.ui->popups[i].open = false;
@@ -155,34 +159,39 @@ static bool load_font(void) {
 }
 
 int panel_height(void) {
-    return app.update_view ? UPDATE_HEIGHT : app.settings ? SETTINGS_HEIGHT :
-        app.count || panel.history_removed_count ? PANEL_HEIGHT : PANEL_COMPACT_HEIGHT;
+    if (app.settings) return app.update_view ? UPDATE_HEIGHT : SETTINGS_HEIGHT;
+    return app.count || panel.history_removed_count ? PANEL_HEIGHT : PANEL_COMPACT_HEIGHT;
 }
-static int main_width(void) {
-    int width = panel.format_widths[app.format];
-    return width ? width : PANEL_WIDTH;
+static int value_width(void) {
+    return max(SELECT_MIN, panel.format_widths[app.format]);
 }
-int panel_width(void) { return app.settings ? PANEL_WIDTH : main_width(); }
+static int picker_x(void) {
+    return GRIP_WIDTH + BUTTON_SIZE * (update_has_notice() ? 2 : 1);
+}
+static int value_x(void) {
+    return picker_x() + BUTTON_SIZE + 4;
+}
+int panel_width(void) {
+    return app.settings ? PANEL_WIDTH : value_x() + value_width() + BUTTON_SIZE + 8;
+}
 static void measure_format_widths(void) {
     static const char *const samples[FORMAT_COUNT] = {
         "#DDDDDD", "hsl(359.9, 99.9%, 99.9%)", "rgb(255, 255, 255)",
         "100,100,100,100", "hwb(359.9, 99.9%, 99.9%)"
     };
-    /* The value selector sits between the two icon buttons. Its insets
-       include the chevron, the gap and both text margins. */
+    /* Reserve the longest value plus the chevron and text margins. */
     for (int i = 0; i < FORMAT_COUNT; i++) {
         float width = cui_measure_text(panel.ui, CUI_FONT_BODY, 16, samples[i], -1).width;
-        panel.format_widths[i] = max(PANEL_MIN_WIDTH, (int)ceilf(width) + 2 * ROW_SIDE + SELECT_INSETS);
+        panel.format_widths[i] = (int)ceilf(width) + SELECT_INSETS;
     }
 }
 int panel_history_capacity(void) {
-    /* Settings and update panels have their own width. Only the active
-       color format determines how many recent colors we keep. */
-    int slots = (main_width() - 2 * HISTORY_MARGIN) / SWATCH_SIZE;
-    return min(HISTORY_MAX, max(1, slots));
+    /* Keep the existing six HEX slots and one extra for each additional
+       button width. The current count and update badge never affect retention. */
+    return min(HISTORY_MAX, 2 + value_width() / BUTTON_SIZE);
 }
 static float history_width(void) {
-    return (float)(main_width() - 2 * HISTORY_MARGIN) / panel_history_capacity();
+    return (float)(panel_width() - 2 * HISTORY_MARGIN) / panel_history_capacity();
 }
 static cui_color accent(void) { return app.dark ? CUI_RGB(0x65ddc4) : CUI_RGB(0x087f70); }
 static cui_color muted(void) { return app.dark ? CUI_RGB(0xa8b3be) : CUI_RGB(0x65737f); }
@@ -204,36 +213,34 @@ static cui_color from_pixel(COLORREF c) {
 static cui_rect bounds(int hit) {
     switch (hit) {
     case MENU:
-        return (cui_rect){1, 1, 30, 30};
+        return app.settings ? (cui_rect){1, 1, 30, 30} : (cui_rect){GRIP_WIDTH, ROW_Y, BUTTON_SIZE, BUTTON_SIZE};
     case NOTICE:
-        return (cui_rect){31, 1, 30, 30};
+        return (cui_rect){GRIP_WIDTH + BUTTON_SIZE, ROW_Y, BUTTON_SIZE, BUTTON_SIZE};
     case HOME:
-        return (cui_rect){17, 531, 338, 41};
+        return (cui_rect){17, 537, 338, 41};
     case ISSUES:
-        return (cui_rect){17, 573, 338, 40};
-    case HIDE:
-        return (cui_rect){(float)panel_width() - 61, 1, 30, 30};
+        return (cui_rect){17, 579, 338, 40};
     case QUIT:
-        return (cui_rect){(float)panel_width() - 31, 1, 30, 30};
+        return app.settings ? (cui_rect){PANEL_WIDTH - 31, 1, 30, 30}
+                            : (cui_rect){(float)panel_width() - BUTTON_SIZE - 4, ROW_Y, BUTTON_SIZE, BUTTON_SIZE};
     case PICK:
-        return (cui_rect){7, 41, 30, 30};
-    case COPY:
-        return (cui_rect){(float)panel_width() - ROW_SIDE, 41, 30, 30};
+        return (cui_rect){(float)picker_x(), ROW_Y, BUTTON_SIZE, BUTTON_SIZE};
     case FORMAT:
-        return app.settings ? (cui_rect){194, 132, 146, 32}
-                            : (cui_rect){ROW_SIDE, 41, (float)panel_width() - 2 * ROW_SIDE, 30};
+        return app.settings ? (cui_rect){194, 117, 146, 32}
+                            : (cui_rect){(float)value_x(), ROW_Y, (float)value_width(), BUTTON_SIZE};
     case STATUS:
-        return (cui_rect){143, 91, 12, 12};
-    case LANGUAGE: return (cui_rect){194, 224, 146, 32};
-    case THEME: return (cui_rect){194, 276, 146, 32};
-    case AUTO_UPDATE: return (cui_rect){28, 414, 312, 36};
-    case SILENT_UPDATE: return (cui_rect){28, 458, 312, 36};
-    case CHECK_UPDATE: return (cui_rect){210, 366, 130, 34};
+        return (cui_rect){143, 77, 12, 12};
+    case LANGUAGE: return (cui_rect){194, 196, 146, 32};
+    case THEME: return (cui_rect){194, 244, 146, 32};
+    case CLOSE_TO_TRAY: return (cui_rect){28, 290, 312, 36};
+    case AUTO_UPDATE: return (cui_rect){28, 422, 312, 36};
+    case SILENT_UPDATE: return (cui_rect){28, 466, 312, 36};
+    case CHECK_UPDATE: return (cui_rect){210, 374, 130, 34};
     case UPDATE_ACTION: return (cui_rect){16, 438, 340, 34};
-    case SHORTCUT: return (cui_rect){168, 80, 172, 32};
+    case SHORTCUT: return (cui_rect){168, 67, 172, 32};
     default: {
         float width = history_width();
-        cui_rect r = {HISTORY_MARGIN + (hit - SWATCH) * width, 86, width, SWATCH_SIZE};
+        cui_rect r = {HISTORY_MARGIN + (hit - SWATCH) * width, HISTORY_Y, width, BUTTON_SIZE};
         float t = panel.history_progress;
         if (t < 1.f) {
             cui_rect from = panel.history_from[hit - SWATCH];
@@ -243,7 +250,7 @@ static cui_rect bounds(int hit) {
             r.y = from.y + (r.y - from.y) * eased;
             r.w = from.w + (r.w - from.w) * eased;
             r.h = from.h + (r.h - from.h) * eased;
-            if (hit == SWATCH && panel.history_action == HISTORY_REORDER)
+            if (hit == SWATCH && panel.history_reorder)
                 r.y -= 16.f * t * (1.f - t);
         }
         return r;
@@ -318,9 +325,10 @@ void panel_animate_history(int previous_index, int next_count) {
     if (!capture_history_animation(previous, opacity))
         return;
     bool is_new = previous_index == app.count;
-    panel.history_action = is_new ? HISTORY_ADD : HISTORY_REORDER;
+    panel.history_reorder = !is_new;
     float width = history_width();
-    panel.history_from[0] = is_new ? (cui_rect){HISTORY_MARGIN + width * .15f, 94, width * .7f, 21} : previous[previous_index];
+    panel.history_from[0] = is_new ? (cui_rect){HISTORY_MARGIN + width * .15f, HISTORY_Y + BUTTON_SIZE * .15f,
+                                               width * .7f, BUTTON_SIZE * .7f} : previous[previous_index];
     panel.history_alpha_from[0] = is_new ? 0.f : opacity[previous_index];
     for (int i = 1; i < next_count; i++) {
         int source = i <= previous_index ? i - 1 : i;
@@ -349,7 +357,7 @@ static void animate_history_removal(int index) {
         panel.history_from[i] = previous[source];
         panel.history_alpha_from[i] = opacity[source];
     }
-    panel.history_action = HISTORY_REMOVE;
+    panel.history_reorder = false;
     start_history_animation();
 }
 static RECT physical(cui_rect r) {
@@ -360,7 +368,8 @@ static bool visible_hit(int id) {
         return app.settings && !app.update_view;
     if (id == NOTICE)
         return !app.settings && update_has_notice();
-    if (id == LANGUAGE || id == THEME || id == AUTO_UPDATE || id == SILENT_UPDATE || id == CHECK_UPDATE)
+    if (id == LANGUAGE || id == THEME || id == CLOSE_TO_TRAY ||
+        id == AUTO_UPDATE || id == SILENT_UPDATE || id == CHECK_UPDATE)
         return app.settings && !app.update_view;
     if (id == UPDATE_ACTION)
         return app.update_view;
@@ -368,7 +377,9 @@ static bool visible_hit(int id) {
         return !app.update_view;
     if (id == SHORTCUT)
         return app.settings && !app.update_view;
-    if (id == PICK || id == COPY || id >= SWATCH)
+    if (id >= SWATCH)
+        return !app.settings && !panel.menu_below;
+    if (id == PICK)
         return !app.settings;
     return true;
 }
@@ -384,7 +395,7 @@ static int hit_test(LPARAM l) {
 }
 static void icon(cui_ctx *ui, int index, int hit, float size) {
     bool hover = panel.hover == hit;
-    cui_color color = hover || index == ICON_CLIPBOARD_COPY || hit == NOTICE ? accent() : ink();
+    cui_color color = hover || hit == NOTICE ? accent() : ink();
     if (hover && hit == NOTICE) color = cui_mix(accent(), ink(), .45f);
     cui_rect box = bounds(hit);
     cui_rect r = {box.x + (box.w - size) / 2, box.y + (box.h - size) / 2, size, size};
@@ -417,9 +428,9 @@ static void update_switch(cui_ctx *ui, int hit, bool on, bool enabled) {
 static void draw_canvas(cui_ctx *ui, cui_rect canvas, void *unused) {
     (void)unused;
     cui_draw_rect_border(ui, canvas, CUI_CORNERS(8), surface(), edge(), 1);
-    /* The expanded selector covers the history row. Keep color slivers
-       out of the popup's rounded edges while it opens and closes. */
-    if (!app.settings && !panel.menu_extent) {
+    /* A menu below the selector covers the second row. Keep the exposed
+       edges free of swatches and disable them until dismissal. */
+    if (!app.settings && !panel.menu_below) {
         for (int i = 0; i < panel.history_removed_count; i++) {
             RemovedSwatch swatch = removed_swatch(i);
             cui_draw_rect(ui, swatch.rect, swatch.corners, swatch.color);
@@ -435,25 +446,27 @@ static void draw_canvas(cui_ctx *ui, cui_rect canvas, void *unused) {
         }
     } else if (app.update_view) {
         cui_draw_rect_border(ui, (cui_rect){16, 132, 340, 244}, CUI_CORNERS(12), card(), edge(), 1);
-        button(ui, UPDATE_ACTION, update_info()->phase != UPDATE_DOWNLOADING);
         const UpdateInfo *u = update_info();
+        button(ui, UPDATE_ACTION, u->phase != UPDATE_DOWNLOADING);
         image_at(ui, u->phase == UPDATE_READY ? ICON_CHECK : ICON_DOWNLOAD,
                  (cui_rect){20, 60, 26, 26}, accent());
     } else if (app.settings) {
-        settings_card(ui, 66, 112, 56);
-        settings_card(ui, 210, 112, 56);
-        settings_card(ui, 354, 144, 56);
-        cui_draw_rect(ui, (cui_rect){28, 454, 312, 1}, CUI_CORNERS(0), edge());
-        settings_card(ui, 530, 84, 42);
-        cui_draw_circle(ui, (cui_vec2){149, 97}, 3,
+        settings_card(ui, 58, 100, 50);
+        settings_card(ui, 188, 144, 48);
+        cui_draw_rect(ui, (cui_rect){28, 284, 312, 1}, CUI_CORNERS(0), edge());
+        settings_card(ui, 362, 144, 56);
+        cui_draw_rect(ui, (cui_rect){28, 462, 312, 1}, CUI_CORNERS(0), edge());
+        settings_card(ui, 536, 84, 42);
+        cui_draw_circle(ui, (cui_vec2){149, 83}, 3,
                         app.hotkey_id && !panel.shortcut_error ? CUI_RGB(0x17a05d) : CUI_RGB(0xdd4f43));
         button(ui, CHECK_UPDATE, true);
+        update_switch(ui, CLOSE_TO_TRAY, app.close_to_tray, true);
         update_switch(ui, AUTO_UPDATE, app.auto_update, true);
         update_switch(ui, SILENT_UPDATE, silent_updates_enabled(), app.auto_update);
-        image_at(ui, ICON_KEYBOARD, (cui_rect){28, 88, 18, 18}, muted());
-        image_at(ui, ICON_PALETTE, (cui_rect){28, 139, 18, 18}, muted());
-        image_at(ui, ICON_LANGUAGE, (cui_rect){28, 231, 18, 18}, muted());
-        image_at(ui, ICON_THEME, (cui_rect){28, 283, 18, 18}, muted());
+        image_at(ui, ICON_KEYBOARD, (cui_rect){28, 74, 18, 18}, muted());
+        image_at(ui, ICON_PALETTE, (cui_rect){28, 124, 18, 18}, muted());
+        image_at(ui, ICON_LANGUAGE, (cui_rect){28, 203, 18, 18}, muted());
+        image_at(ui, ICON_THEME, (cui_rect){28, 251, 18, 18}, muted());
         if (panel.hover == HOME || panel.hover == ISSUES) {
             cui_corners corners = panel.hover == HOME ? (cui_corners){11, 11, 0, 0}
                                                       : (cui_corners){0, 0, 11, 11};
@@ -461,21 +474,13 @@ static void draw_canvas(cui_ctx *ui, cui_rect canvas, void *unused) {
         }
     }
     icon(ui, app.settings ? ICON_BACK : ICON_SETTINGS, MENU, 20);
-    icon(ui, ICON_MINUS, HIDE, 20);
     icon(ui, ICON_CLOSE, QUIT, 18);
     if (!app.settings) {
+        image_at(ui, ICON_GRIP, (cui_rect){3, ROW_Y + 6, 18, 18}, muted());
         icon(ui, ICON_PICK, PICK, 20);
-        ULONGLONG now = GetTickCount64();
-        if (now < panel.copied_until) {
-            cui_request_wakeup(ui, (float)(panel.copied_until - now) / 1000.f);
-            icon(ui, ICON_CLIPBOARD_COPY, COPY, 18);
-        } else {
-            panel.copied_until = 0;
-            icon(ui, ICON_CLIPBOARD, COPY, 18);
-        }
         if (update_has_notice()) {
             icon(ui, ICON_RESTART, NOTICE, 19);
-            cui_draw_circle(ui, (cui_vec2){bounds(NOTICE).x + 24, 6}, 3, CUI_RGB(0xf09a38));
+            cui_draw_circle(ui, (cui_vec2){bounds(NOTICE).x + 24, ROW_Y + 5}, 3, CUI_RGB(0xf09a38));
         }
     }
     draw_labels(ui);
@@ -539,18 +544,19 @@ static void draw_labels(cui_ctx *ui) {
         label(ui, action_label(), bounds(UPDATE_ACTION), 14,
               u->phase == UPDATE_DOWNLOADING ? ink() : app.dark ? CUI_RGB(0x102c27) : CUI_RGB(0xffffff), DT_CENTER);
     } else {
-        label(ui, tr(L"取色", L"COLOR PICKING"), (cui_rect){20, 40, 320, 26}, 12, muted(), DT_LEFT);
-        label(ui, tr(L"外观", L"APPEARANCE"), (cui_rect){20, 184, 320, 26}, 12, muted(), DT_LEFT);
-        label(ui, tr(L"软件更新", L"UPDATES"), (cui_rect){20, 328, 320, 26}, 12, muted(), DT_LEFT);
-        label(ui, tr(L"关于", L"ABOUT"), (cui_rect){20, 504, 320, 26}, 12, muted(), DT_LEFT);
-        label(ui, tr(L"快捷键", L"Shortcut"), (cui_rect){54, 82, 88, 30}, 14, ink(), DT_LEFT);
-        label(ui, tr(L"默认格式", L"Format"), (cui_rect){54, 133, 132, 30}, 14, ink(), DT_LEFT);
-        label(ui, tr(L"语言", L"Language"), (cui_rect){54, 225, 132, 30}, 14, ink(), DT_LEFT);
-        label(ui, tr(L"主题", L"Theme"), (cui_rect){54, 277, 132, 30}, 14, ink(), DT_LEFT);
+        label(ui, tr(L"取色", L"COLOR PICKING"), (cui_rect){20, 32, 320, 26}, 12, muted(), DT_LEFT);
+        label(ui, tr(L"常规", L"GENERAL"), (cui_rect){20, 162, 320, 26}, 12, muted(), DT_LEFT);
+        label(ui, tr(L"软件更新", L"UPDATES"), (cui_rect){20, 336, 320, 26}, 12, muted(), DT_LEFT);
+        label(ui, tr(L"关于", L"ABOUT"), (cui_rect){20, 510, 320, 26}, 12, muted(), DT_LEFT);
+        label(ui, tr(L"快捷键", L"Shortcut"), (cui_rect){54, 68, 88, 30}, 14, ink(), DT_LEFT);
+        label(ui, tr(L"默认格式", L"Format"), (cui_rect){54, 118, 132, 30}, 14, ink(), DT_LEFT);
+        label(ui, tr(L"语言", L"Language"), (cui_rect){54, 197, 132, 30}, 14, ink(), DT_LEFT);
+        label(ui, tr(L"主题", L"Theme"), (cui_rect){54, 245, 132, 30}, 14, ink(), DT_LEFT);
+        label(ui, tr(L"关闭时最小化到托盘", L"Minimize to tray on close"), bounds(CLOSE_TO_TRAY), 14, ink(), DT_LEFT);
         label(ui, tr(L"自动检查更新", L"Check automatically"), bounds(AUTO_UPDATE), 14, ink(), DT_LEFT);
         label(ui, tr(L"静默更新", L"Silent updates"), bounds(SILENT_UPDATE), 14, app.auto_update ? ink() : muted(), DT_LEFT);
-        label(ui, version, (cui_rect){28, 364, 176, 22}, 12, ink(), DT_LEFT);
-        label(ui, update_status(), (cui_rect){28, 387, 176, 21}, 12, muted(), DT_LEFT);
+        label(ui, version, (cui_rect){28, 372, 176, 22}, 12, ink(), DT_LEFT);
+        label(ui, update_status(), (cui_rect){28, 395, 176, 21}, 12, muted(), DT_LEFT);
         label(ui, update_can_view() ? tr(L"查看更新", L"View update") : tr(L"检查更新", L"Check updates"),
               bounds(CHECK_UPDATE), 12, app.dark ? CUI_RGB(0x102c27) : CUI_RGB(0xffffff), DT_CENTER);
         cui_rect website = bounds(HOME), feedback = bounds(ISSUES);
@@ -621,6 +627,9 @@ static void format_preview(cui_ctx *ui, cui_node *node, void *data) {
    closed caption is the copyable value, with previews beside the menu names. */
 static void style_value_select(cui_ctx *ui, int first) {
     cui_id id = cui_make_id(ui, "format");
+    ULONGLONG now = GetTickCount64();
+    if (panel.copied_until <= now) panel.copied_until = 0;
+    else cui_request_wakeup(ui, (float)(panel.copied_until - now) / 1000.f);
     for (int i = first; i < ui->node_count; i++) {
         cui_node *n = &ui->nodes[i];
         if (n->id == id && n->first >= 0) {
@@ -631,8 +640,20 @@ static void style_value_select(cui_ctx *ui, int first) {
                 caption->text = panel.value;
                 caption->text_len = (int)strlen(panel.value);
             }
+            /* A successful write briefly replaces the chevron. The entire
+               field remains a format selector during the feedback. */
+            if (panel.copied_until && !popup_active() && caption->next >= 0) {
+                cui_node *chevron = &ui->nodes[caption->next];
+                chevron->text = CUI_ICON_CHECK;
+                chevron->text_color = accent();
+            }
         } else if ((n->flags & CUI_NF_FLOATING) && n->anchor == id) {
+            /* Lay the menu out off the bottom of the panel. Its owned
+               window can present that part of the same CUI frame on either side. */
+            panel.menu_id = n->id;
+            cui_rect field = bounds(FORMAT);
             n->placement = CUI_PLACE_BOTTOM;
+            n->offset = PANEL_HEIGHT + 16 - (field.y + field.h);
             n->min_w = max(n->min_w, min(224.f, (float)panel_width() - 16));
         } else if ((n->flags & CUI_NF_INTERACTIVE) && n->first >= 0) {
             cui_node *item = &ui->nodes[n->first];
@@ -668,7 +689,8 @@ static void draw_controls(cui_ctx *ui) {
     theme->colors[CUI_TOKEN_ACCENT_STRONG] = accent();
     theme->colors[CUI_TOKEN_FOCUS_RING] = accent();
     custom_control(ui, MENU); custom_control(ui, NOTICE);
-    custom_control(ui, HIDE); custom_control(ui, QUIT);
+    if (app.settings) custom_control(ui, QUIT);
+    else custom_control(ui, PICK);
     if (!app.update_view) {
         cui_rect r;
         if (app.settings) {
@@ -709,19 +731,28 @@ static void draw_controls(cui_ctx *ui) {
                 PostMessageW(app.window, MSG_PANEL_REFRESH, 0, 0);
             }
             cui__close(ui);
+            custom_control(ui, CLOSE_TO_TRAY);
             custom_control(ui, CHECK_UPDATE); custom_control(ui, AUTO_UPDATE);
             if (app.auto_update) custom_control(ui, SILENT_UPDATE);
             custom_control(ui, HOME); custom_control(ui, ISSUES);
         } else {
-            custom_control(ui, PICK); custom_control(ui, COPY);
             for (int i = 0; i < app.count; i++) custom_control(ui, SWATCH + i);
+            custom_control(ui, QUIT);
         }
     } else {
+        const UpdateInfo *u = update_info();
+        char *notes = u->notes;
+        if (!notes || !*notes) {
+            if (u->version[0])
+                notes = app.english ? "No release notes were provided for this version." : "此版本未提供更新说明。";
+            else
+                notes = app.english ? "Release notes will appear here when an update is available." : "检查到新版本后，可在这里查看更新内容。";
+        }
         slot(ui, (cui_rect){24, 140, 324, 228});
-        cui_textarea_ex(ui, "release-notes", panel.notes ? panel.notes : "", panel.notes ? strlen(panel.notes) + 1 : 1,
+        cui_textarea_ex(ui, "release-notes", notes, strlen(notes) + 1,
                        &(cui_input_opts){.read_only = true, .height = 228, .width = CUI_PX(324)});
         cui__close(ui);
-        update_progress_bar(ui, update_info());
+        update_progress_bar(ui, u);
         custom_control(ui, UPDATE_ACTION);
     }
     for (int i = 0; i < ui->node_count; i++) {
@@ -734,6 +765,78 @@ static void draw_controls(cui_ctx *ui) {
         n->paint = svg_glyph; n->paint_data = (void *)(uintptr_t)(index + 1);
     }
 }
+static void blit_frame(HDC dc, RECT src) {
+    int w = panel.bitmap_width, h = src.bottom - src.top;
+    if (IsRectEmpty(&src) || src.top < 0 || src.bottom > panel.bitmap_height || src.right > w) return;
+    BITMAPINFO bi = {.bmiHeader = {.biSize = sizeof(BITMAPINFOHEADER), .biWidth = w,
+                                   .biHeight = -h, .biPlanes = 1, .biBitCount = 32, .biCompression = BI_RGB}};
+    SetDIBitsToDevice(dc, -src.left, 0, w, h, 0, 0, 0, h,
+                      panel.pixels + 4 * w * src.top, &bi, DIB_RGB_COLORS);
+}
+static LRESULT CALLBACK menu_proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
+    switch (msg) {
+    case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        blit_frame(BeginPaint(hwnd, &ps), panel.menu_source);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_PRINTCLIENT:
+        blit_frame((HDC)w, panel.menu_source);
+        return 0;
+    case WM_MOUSEMOVE:
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONUP:
+    case WM_RBUTTONDOWN:
+    case WM_RBUTTONUP:
+        /* CUI hit tests in the shared frame, including during mouse capture. */
+        l = MAKELPARAM(GET_X_LPARAM(l) + panel.menu_source.left, GET_Y_LPARAM(l) + panel.menu_source.top);
+        /* fall through */
+    case WM_MOUSELEAVE:
+    case WM_MOUSEWHEEL:
+    case WM_CAPTURECHANGED: {
+        LRESULT result;
+        if (panel_message(hwnd, msg, w, l, &result)) return result;
+        break;
+    }
+    }
+    return DefWindowProcW(hwnd, msg, w, l);
+}
+static void sync_menu(void) {
+    RECT src = panel.menu_id ? physical(cui_get_rect(panel.ui, panel.menu_id)) : (RECT){0};
+    if (IsRectEmpty(&src) || !IsWindowVisible(app.window)) {
+        if (IsWindowVisible(panel.menu)) ShowWindow(panel.menu, SW_HIDE);
+        if (panel.menu_below) InvalidateRect(app.window, NULL, FALSE);
+        panel.menu_below = false;
+        return;
+    }
+    int width = src.right - src.left, height = src.bottom - src.top;
+    RECT owner, previous;
+    GetWindowRect(app.window, &owner);
+    GetWindowRect(panel.menu, &previous);
+    MONITORINFO monitor = {.cbSize = sizeof(monitor)};
+    GetMonitorInfoW(MonitorFromWindow(app.window, MONITOR_DEFAULTTONEAREST), &monitor);
+    RECT work = monitor.rcWork, field = physical(bounds(FORMAT));
+    int below = owner.top + field.bottom + px(MENU_GAP);
+    int above = owner.top + field.top - px(MENU_GAP);
+    int room_below = work.bottom - below, room_above = above - work.top;
+    bool down = room_below >= height || room_below >= room_above;
+    int x = max(work.left, min(owner.left + src.left, work.right - width));
+    int y = max(work.top, min(down ? below : above - height, work.bottom - height));
+    if (panel.menu_below != down) InvalidateRect(app.window, NULL, FALSE);
+    panel.menu_below = down;
+    panel.menu_source = src;
+    bool resize = previous.right - previous.left != width || previous.bottom - previous.top != height;
+    if (resize) {
+        HRGN region = CreateRoundRectRgn(0, 0, width + 1, height + 1, px(20), px(20));
+        if (!SetWindowRgn(panel.menu, region, FALSE)) DeleteObject(region);
+    }
+    if (resize || previous.left != x || previous.top != y || !IsWindowVisible(panel.menu))
+        SetWindowPos(panel.menu, NULL, x, y, width, height, SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW);
+    RedrawWindow(panel.menu, NULL, NULL, RDW_INVALIDATE | RDW_UPDATENOW);
+}
 static void paint(HDC target) {
     if (panel.history_progress < 1.f) {
         ULONGLONG elapsed = GetTickCount64() - panel.history_started;
@@ -742,12 +845,10 @@ static void paint(HDC target) {
         else
             panel.history_progress = (float)elapsed / HISTORY_DURATION_MS;
     }
-    sync_geometry();
+    RECT rc = sync_geometry(false);
     PAINTSTRUCT ps;
     HDC dc = target ? target : BeginPaint(app.window, &ps);
-    RECT rc;
-    GetClientRect(app.window, &rc);
-    int w = rc.right, h = rc.bottom;
+    int w = rc.right, h = app.settings ? rc.bottom : px(PANEL_HEIGHT + MENU_SPACE);
     size_t size = (size_t)w * h * 4;
     if (size > panel.capacity) {
         void *p = realloc(panel.pixels, size);
@@ -769,17 +870,18 @@ static void paint(HDC target) {
         cui_canvas(panel.ui, "panel", CUI_PX(panel_width()), CUI_PX(panel_height()), draw_canvas, NULL, 0);
         panel.ui->nodes[panel.ui->last_node].flags &= ~CUI_NF_INTERACTIVE;
         cui__close(panel.ui);
+        panel.menu_id = 0;
         draw_controls(panel.ui);
         cui_end_frame(panel.ui);
+        if (!panel.menu_id) h = rc.bottom;
+        panel.bitmap_width = w;
+        panel.bitmap_height = h;
         cui_sw_render(panel.renderer, cui_get_draw_data(panel.ui), panel.pixels, w, h, w * 4, CUI_SW_BGRA);
-        BITMAPINFO bi = {.bmiHeader = {.biSize = sizeof(BITMAPINFOHEADER),
-                                       .biWidth = w,
-                                       .biHeight = -h,
-                                       .biPlanes = 1,
-                                       .biBitCount = 32,
-                                       .biCompression = BI_RGB}};
-        SetDIBitsToDevice(dc, 0, 0, w, h, 0, 0, 0, h, panel.pixels, &bi, DIB_RGB_COLORS);
-        sync_geometry();
+        blit_frame(dc, rc);
+        /* A format selection can resize the panel within this frame. */
+        if (rc.right != px(panel_width()) || rc.bottom != px(panel_height()))
+            sync_geometry(false);
+        sync_menu();
         float wakeup = cui_next_wakeup(panel.ui);
         if (IsWindowVisible(app.window) && (cui_needs_redraw(panel.ui) || wakeup >= 0))
             SetTimer(app.window, TIMER_CUI, cui_needs_redraw(panel.ui) ? 16 : max(16, (UINT)(wakeup * 1000)), NULL);
@@ -796,14 +898,11 @@ static const wchar_t *tooltip(int hit) {
         return tr(L"官网", L"Project website");
     case ISSUES:
         return tr(L"反馈", L"Report an issue");
-    case HIDE:
-        return tr(L"隐藏到托盘", L"Hide to tray");
     case QUIT:
-        return tr(L"退出软件", L"Quit");
+        if (app.settings) return tr(L"返回主界面", L"Back to main panel");
+        return app.close_to_tray ? tr(L"最小化到托盘", L"Minimize to tray") : tr(L"退出软件", L"Quit");
     case PICK:
         return tr(L"取色（C 切换格式，Esc 取消）", L"Pick a color (C changes format, Esc cancels)");
-    case COPY:
-        return tr(L"复制颜色值", L"Copy color value");
     case FORMAT:
         return app.settings ? tr(L"默认颜色格式", L"Default color format")
                             : tr(L"点击切换颜色格式，Ctrl+C 复制色值", L"Select a color format. Ctrl+C copies the value.");
@@ -816,6 +915,9 @@ static const wchar_t *tooltip(int hit) {
     case NOTICE: return tr(L"更新已就绪，点击查看更新内容和重启选项", L"Update ready. Click for release notes and restart options.");
     case LANGUAGE: return tr(L"界面语言", L"Interface language");
     case THEME: return tr(L"界面主题", L"Interface theme");
+    case CLOSE_TO_TRAY:
+        return tr(L"关闭主界面后继续在托盘运行，使用托盘菜单可退出软件。",
+                  L"Keep running in the tray when the main panel closes. Use Quit in the tray menu to exit.");
     case AUTO_UPDATE: return tr(L"每 24 小时自动检查一次更新", L"Check for updates automatically every 24 hours.");
     case SILENT_UPDATE:
         if (!app.auto_update) return tr(L"开启自动检查更新后可用", L"Enable automatic checks to use silent updates.");
@@ -825,7 +927,7 @@ static const wchar_t *tooltip(int hit) {
     case UPDATE_ACTION: return action_label();
     case SHORTCUT: return tr(L"输入快捷键，按回车保存", L"Type a shortcut and press Enter to save");
     default:
-        return tr(L"单击查看，双击复制，右键删除", L"Click to view, double-click to copy, right-click to delete");
+        return tr(L"单击复制，右键删除", L"Click to copy, right-click to delete");
     }
 }
 static void update_tips(void) {
@@ -846,21 +948,26 @@ void panel_refresh(void) {
     }
     panel.hover = NONE;
     cui_set_theme(panel.ui, app.dark ? CUI_THEME_DARK : CUI_THEME_LIGHT);
-    panel_update_changed();
-    update_tips();
-    RedrawWindow(app.window, NULL, NULL, RDW_INVALIDATE);
+    panel_refresh_controls();
 }
-void panel_update_changed(void) {
-    const wchar_t *notes = update_info()->notes;
-    if (!notes || !*notes)
-        notes = update_info()->version[0] ? tr(L"此版本未提供更新说明。", L"No release notes were provided for this version.")
-                                          : tr(L"检查到新版本后，可在这里查看更新内容。", L"Release notes will appear here when an update is available.");
-    if (notes != panel.shown_notes) {
-        char *text = utf8(notes);
-        if (text) { free(panel.notes); panel.notes = text; panel.shown_notes = notes; }
-    }
+void panel_refresh_controls(void) {
     update_tips();
     InvalidateRect(app.window, NULL, FALSE);
+}
+static void restore_shortcut(void) {
+    WideCharToMultiByte(CP_UTF8, 0, app.hotkey, -1, panel.shortcut, sizeof(panel.shortcut), NULL, NULL);
+    panel.shortcut_dirty = panel.shortcut_error = false;
+}
+void panel_set_settings(bool open) {
+    commit_shortcut();
+    close_popups();
+    app.update_view = false;
+    app.settings = open;
+    if (open) {
+        restore_shortcut();
+        if (!app.hotkey_id && set_hotkey(app.hotkey, false)) tray_update_changed();
+    }
+    panel_layout();
 }
 void panel_open_updates(void) {
     commit_shortcut();
@@ -896,48 +1003,36 @@ static bool load_icons(void) {
     panel.icon_size = size;
     return true;
 }
-static void sync_geometry(void) {
-    bool expanded = !app.settings && panel.menu_pending;
-    for (int i = 0; !app.settings && i < panel.ui->popup_count; i++)
-        if (panel.ui->popups[i].open || panel.ui->popups[i].s.x > .01f) expanded = true;
-    panel.menu_extent = expanded;
-    int height = expanded ? MENU_HEIGHT : panel_height();
-    int width = panel_width();
-    RECT client; GetClientRect(app.window, &client);
-    if (client.bottom != px(height) || client.right != px(width)) {
+static RECT sync_geometry(bool layout) {
+    int width = px(panel_width()), height = px(panel_height());
+    RECT client = {0};
+    GetClientRect(app.window, &client);
+    if (layout || client.bottom != height || client.right != width) {
         RECT rect; GetWindowRect(app.window, &rect);
         MONITORINFO monitor = {.cbSize = sizeof(monitor)};
         GetMonitorInfoW(MonitorFromWindow(app.window, MONITOR_DEFAULTTONEAREST), &monitor);
-        int x = max(monitor.rcWork.left, min(rect.left, monitor.rcWork.right - px(width)));
-        int y = max(monitor.rcWork.top, min(rect.top, monitor.rcWork.bottom - px(height)));
-        SetWindowPos(app.window, NULL, x, y, px(width), px(height), SWP_NOZORDER | SWP_NOACTIVATE);
-        update_tips();
+        int x = max(monitor.rcWork.left, min(rect.left, monitor.rcWork.right - width));
+        int y = max(monitor.rcWork.top, min(rect.top, monitor.rcWork.bottom - height));
+        SetWindowPos(app.window, NULL, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+        GetClientRect(app.window, &client);
+        if (!layout) update_tips(); /* Full layouts refresh the tips in panel_refresh. */
     }
-    HRGN region = CreateRoundRectRgn(0, 0, px(width) + 1, px(panel_height()) + 1, px(16), px(16));
-    if (expanded) {
-        for (int i = 0; i < panel.ui->popup_count; i++) {
-            cui_popup *popup = &panel.ui->popups[i];
-            if (!popup->open && popup->s.x <= .01f) continue;
-            RECT r = physical(cui_get_rect(panel.ui, popup->id));
-            HRGN menu = CreateRoundRectRgn(r.left, r.top, r.right + 1, r.bottom + 1, px(20), px(20));
-            CombineRgn(region, region, menu, RGN_OR); DeleteObject(menu);
+    if (client.right != panel.region_width || client.bottom != panel.region_height || app.dpi != panel.region_dpi) {
+        HRGN region = CreateRoundRectRgn(0, 0, client.right + 1, client.bottom + 1, px(16), px(16));
+        if (region && SetWindowRgn(app.window, region, FALSE)) {
+            panel.region_width = client.right;
+            panel.region_height = client.bottom;
+            panel.region_dpi = app.dpi;
+        } else if (region) {
+            DeleteObject(region);
         }
     }
-    HRGN current = CreateRectRgn(0, 0, 0, 0);
-    if (GetWindowRgn(app.window, current) != ERROR && EqualRgn(current, region)) DeleteObject(region);
-    else SetWindowRgn(app.window, region, FALSE);
-    DeleteObject(current);
+    return client;
 }
 void panel_layout(void) {
     load_icons();
-    RECT rect; GetWindowRect(app.window, &rect);
-    MONITORINFO monitor = {.cbSize = sizeof(monitor)};
-    GetMonitorInfoW(MonitorFromWindow(app.window, MONITOR_DEFAULTTONEAREST), &monitor);
-    int width = px(panel_width()), height = px(panel.menu_extent && !app.settings ? MENU_HEIGHT : panel_height());
-    int x = max(monitor.rcWork.left, min(rect.left, monitor.rcWork.right - width));
-    int y = max(monitor.rcWork.top, min(rect.top, monitor.rcWork.bottom - height));
-    SetWindowPos(app.window, NULL, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
-    sync_geometry(); panel_refresh();
+    sync_geometry(true);
+    panel_refresh();
 }
 static void commit_shortcut(void) {
     if (!panel.shortcut_dirty) return;
@@ -946,7 +1041,7 @@ static void commit_shortcut(void) {
     panel.shortcut_error = !set_hotkey(input, true);
     tray_update_changed();
     panel.shortcut_dirty = false;
-    update_tips(); InvalidateRect(app.window, NULL, FALSE);
+    panel_refresh_controls();
 }
 bool panel_init(void) {
     panel.renderer = cui_sw_create();
@@ -957,7 +1052,12 @@ bool panel_init(void) {
     measure_format_widths();
     cui_platform_iface platform = {.set_clipboard = set_clipboard, .get_clipboard = get_clipboard, .set_text_input_rect = ime_caret};
     cui_set_platform(panel.ui, &platform);
-    WideCharToMultiByte(CP_UTF8, 0, app.hotkey, -1, panel.shortcut, sizeof(panel.shortcut), NULL, NULL);
+    WNDCLASSW cls = {.hInstance = app.instance, .lpfnWndProc = menu_proc,
+                     .lpszClassName = L"ColorPickerFormatMenu", .hCursor = LoadCursorW(NULL, IDC_HAND)};
+    if (!RegisterClassW(&cls) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
+    panel.menu = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, cls.lpszClassName, L"", WS_POPUP,
+                                 0, 0, 0, 0, app.window, NULL, app.instance, NULL);
+    if (!panel.menu) return false;
     panel.tips = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, NULL, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
                                 CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
                                 app.window, NULL, app.instance, NULL);
@@ -974,22 +1074,12 @@ void panel_destroy(void) {
         cui_destroy(panel.ui);
     }
     if (panel.renderer) cui_sw_destroy(panel.renderer);
-    free(panel.pixels); free(panel.notes); free(panel.clipboard);
+    free(panel.pixels); free(panel.clipboard);
 }
 static void activate(int hit) {
     switch (hit) {
     case MENU:
-        commit_shortcut(); close_popups();
-        if (app.update_view)
-            app.update_view = false;
-        else
-            app.settings = !app.settings;
-        if (app.settings) {
-            WideCharToMultiByte(CP_UTF8, 0, app.hotkey, -1, panel.shortcut, sizeof(panel.shortcut), NULL, NULL);
-            panel.shortcut_error = false;
-            if (!app.hotkey_id && set_hotkey(app.hotkey, false)) tray_update_changed();
-        }
-        panel_layout();
+        panel_set_settings(!app.settings || app.update_view);
         break;
     case HOME:
     case ISSUES:
@@ -998,17 +1088,11 @@ static void activate(int hit) {
                                   : L"https://github.com/Hunlongyu/color-picker/issues",
                       NULL, NULL, SW_SHOWNORMAL);
         break;
-    case HIDE:
-        ShowWindow(app.window, SW_HIDE);
-        break;
     case QUIT:
         PostMessageW(app.window, WM_CLOSE, 0, 0);
         break;
     case PICK:
         start_picker();
-        break;
-    case COPY:
-        copy_value();
         break;
     case NOTICE:
         if (update_has_notice()) panel_open_updates();
@@ -1019,6 +1103,11 @@ static void activate(int hit) {
         break;
     case UPDATE_ACTION:
         update_action();
+        break;
+    case CLOSE_TO_TRAY:
+        app.close_to_tray = !app.close_to_tray;
+        save_option(L"closeToTray", app.close_to_tray ? L"1" : L"0");
+        panel_refresh_controls();
         break;
     case AUTO_UPDATE:
         set_auto_update(!app.auto_update);
@@ -1031,6 +1120,7 @@ static void activate(int hit) {
             app.color = app.history[hit - SWATCH];
             app.has_color = true;
             refresh_value();
+            copy_value();
         }
     }
 }
@@ -1058,13 +1148,7 @@ static int input_mods(void) {
 static void input_frame(void) {
     RedrawWindow(app.window, NULL, NULL, RDW_INVALIDATE | RDW_UPDATENOW);
 }
-static void prepare_menu(void) {
-    if (!app.settings && !panel.menu_extent) {
-        panel.menu_pending = panel.menu_extent = true;
-        panel_layout();
-    }
-}
-bool panel_message(UINT msg, WPARAM w, LPARAM l, LRESULT *result) {
+bool panel_message(HWND source, UINT msg, WPARAM w, LPARAM l, LRESULT *result) {
     *result = 0;
     switch (msg) {
     case MSG_PANEL_ACTION:
@@ -1079,17 +1163,19 @@ bool panel_message(UINT msg, WPARAM w, LPARAM l, LRESULT *result) {
             InvalidateRect(app.window, NULL, FALSE);
         } else if (w == TIMER_HISTORY) {
             if (app.settings || !IsWindowVisible(app.window)) finish_history_animation();
-            RECT r = physical((cui_rect){2, 78, (float)panel_width() - 4, 49});
-            InvalidateRect(app.window, &r, FALSE);
+            InvalidateRect(app.window, NULL, FALSE);
         } else return false;
         break;
+    case WM_MOVE:
+        if (IsWindowVisible(panel.menu)) InvalidateRect(app.window, NULL, FALSE);
+        return false;
     case WM_SHOWWINDOW:
         if (!w) {
             panel.copied_until = 0;
             finish_history_animation(); commit_shortcut(); close_popups();
             cui_input_focus(panel.ui, false);
             KillTimer(app.window, TIMER_CUI);
-            sync_geometry();
+            sync_geometry(false);
         } else {
             InvalidateRect(app.window, NULL, FALSE);
         }
@@ -1101,7 +1187,7 @@ bool panel_message(UINT msg, WPARAM w, LPARAM l, LRESULT *result) {
         cui_input_focus(panel.ui, true); InvalidateRect(app.window, NULL, FALSE); break;
     case WM_KILLFOCUS:
         commit_shortcut(); close_popups(); cui_input_focus(panel.ui, false);
-        sync_geometry(); InvalidateRect(app.window, NULL, FALSE); break;
+        sync_geometry(false); InvalidateRect(app.window, NULL, FALSE); break;
     case WM_KEYDOWN:
     case WM_KEYUP:
     case WM_SYSKEYDOWN:
@@ -1114,8 +1200,7 @@ bool panel_message(UINT msg, WPARAM w, LPARAM l, LRESULT *result) {
         }
         if (down && w == VK_ESCAPE && !popup_active()) {
             if (cui_focused_id(panel.ui) == control_id(SHORTCUT)) {
-                WideCharToMultiByte(CP_UTF8, 0, app.hotkey, -1, panel.shortcut, sizeof(panel.shortcut), NULL, NULL);
-                panel.shortcut_dirty = panel.shortcut_error = false;
+                restore_shortcut();
                 update_tips(); cui_focus_id(panel.ui, 0); input_frame(); break;
             }
             if (!cui_wants_keyboard(panel.ui)) {
@@ -1123,12 +1208,8 @@ bool panel_message(UINT msg, WPARAM w, LPARAM l, LRESULT *result) {
                 break;
             }
         }
-        if (down && cui_focused_id(panel.ui) == cui_make_id(panel.ui, "format") &&
-            (w == VK_RETURN || w == VK_SPACE || w == VK_DOWN || w == VK_UP))
-            prepare_menu();
         cui_input_key(panel.ui, input_key(w), down, input_mods());
         input_frame();
-        if (down) { panel.menu_pending = false; sync_geometry(); }
         break;
     }
     case WM_CHAR: {
@@ -1166,9 +1247,11 @@ bool panel_message(UINT msg, WPARAM w, LPARAM l, LRESULT *result) {
         cui_input_mouse_move(panel.ui, (float)GET_X_LPARAM(l) * 96 / app.dpi, (float)GET_Y_LPARAM(l) * 96 / app.dpi);
         panel.hover = popup_active() ? NONE : hit_test(l);
         InvalidateRect(app.window, NULL, FALSE);
-        SetCursor(LoadCursorW(NULL, panel.hover == SHORTCUT ? IDC_IBEAM :
+        SetCursor(LoadCursorW(NULL, source == panel.menu ? IDC_HAND :
+                              !app.settings && !panel.hover && !popup_active() ? IDC_SIZEALL :
+                              panel.hover == SHORTCUT ? IDC_IBEAM :
                               panel.hover && panel.hover != STATUS ? IDC_HAND : IDC_ARROW));
-        TRACKMOUSEEVENT track = {sizeof(track), TME_LEAVE, app.window, 0}; TrackMouseEvent(&track);
+        TRACKMOUSEEVENT track = {sizeof(track), TME_LEAVE, source, 0}; TrackMouseEvent(&track);
         break;
     }
     case WM_MOUSELEAVE:
@@ -1177,30 +1260,31 @@ bool panel_message(UINT msg, WPARAM w, LPARAM l, LRESULT *result) {
     case WM_LBUTTONDBLCLK: {
         SetFocus(app.window);
         int hit = hit_test(l);
-        if (!hit && GET_Y_LPARAM(l) < px(31) && !popup_active()) {
-            commit_shortcut(); SendMessageW(app.window, WM_NCLBUTTONDOWN, HTCAPTION, 0); break;
+        if (source == app.window && !hit && (!app.settings || GET_Y_LPARAM(l) < px(31)) && !popup_active()) {
+            POINT at = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+            ClientToScreen(app.window, &at);
+            commit_shortcut();
+            SendMessageW(app.window, WM_NCLBUTTONDOWN, HTCAPTION, MAKELPARAM(at.x, at.y));
+            break;
         }
-        bool double_swatch = msg == WM_LBUTTONDBLCLK && hit >= SWATCH && !popup_active();
-        if (hit == FORMAT) prepare_menu();
         cui_input_mouse_move(panel.ui, (float)GET_X_LPARAM(l) * 96 / app.dpi, (float)GET_Y_LPARAM(l) * 96 / app.dpi);
         cui_input_mouse_button(panel.ui, CUI_MOUSE_LEFT, true);
-        SetCapture(app.window); input_frame();
-        if (double_swatch) { activate(hit); copy_value(); }
+        SetCapture(source); input_frame();
         break;
     }
     case WM_LBUTTONUP:
         cui_input_mouse_move(panel.ui, (float)GET_X_LPARAM(l) * 96 / app.dpi, (float)GET_Y_LPARAM(l) * 96 / app.dpi);
         cui_input_mouse_button(panel.ui, CUI_MOUSE_LEFT, false);
-        panel.menu_pending = false; input_frame();
+        input_frame();
         panel.ui->active = 0;
-        if (GetCapture() == app.window) ReleaseCapture();
+        if (GetCapture() == source) ReleaseCapture();
         break;
     case WM_CAPTURECHANGED:
         cui_input_mouse_button(panel.ui, CUI_MOUSE_LEFT, false);
         panel.ui->active = 0;
         break;
     case WM_RBUTTONDOWN:
-        panel.suppress_history = popup_active();
+        panel.suppress_history = source == panel.menu || popup_active();
         cui_input_mouse_move(panel.ui, (float)GET_X_LPARAM(l) * 96 / app.dpi, (float)GET_Y_LPARAM(l) * 96 / app.dpi);
         cui_input_mouse_button(panel.ui, CUI_MOUSE_RIGHT, true); input_frame(); break;
     case WM_RBUTTONUP: {

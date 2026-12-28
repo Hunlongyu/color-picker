@@ -4,6 +4,7 @@
 #include "../src/icons.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <winver.h>
 #include "au_internal.h"
 static wchar_t opened_link[256];
 static HINSTANCE WINAPI capture_link(HWND window, LPCWSTR verb, LPCWSTR path, LPCWSTR args, LPCWSTR dir, INT show) {
@@ -15,9 +16,16 @@ static int failing_icon = -1;
 static bool test_icon_pixels(int index, int size, unsigned char *rgba) {
     return index != failing_icon && icon_pixels(index, size, rgba);
 }
+static int rounded_regions;
+static HRGN WINAPI count_rounded_region(int l, int t, int r, int b, int w, int h) {
+    rounded_regions++;
+    return CreateRoundRectRgn(l, t, r, b, w, h);
+}
+#define CreateRoundRectRgn count_rounded_region
 #define icon_pixels test_icon_pixels
 #define ShellExecuteW capture_link
 #include "../src/panel.c"
+#undef CreateRoundRectRgn
 #undef ShellExecuteW
 #undef icon_pixels
 #include "../src/main.c"
@@ -59,6 +67,16 @@ static BOOL test_close_clipboard(void) {
     return TRUE;
 }
 static BOOL no_beep(UINT kind) { (void)kind; return TRUE; }
+static int history_writes;
+static bool reject_history_write;
+static BOOL WINAPI test_write_profile(LPCWSTR section, LPCWSTR key, LPCWSTR value, LPCWSTR path) {
+    if (!wcscmp(section, L"history")) {
+        history_writes++;
+        if (reject_history_write) return FALSE;
+    }
+    return WritePrivateProfileStringW(section, key, value, path);
+}
+#define WritePrivateProfileStringW test_write_profile
 #define OpenClipboard test_open_clipboard
 #define EmptyClipboard test_empty_clipboard
 #define SetClipboardData test_set_clipboard
@@ -67,6 +85,7 @@ static BOOL no_beep(UINT kind) { (void)kind; return TRUE; }
 #define GetUserDefaultUILanguage test_ui_language
 #define RegGetValueW test_theme
 #include "../src/state.c"
+#undef WritePrivateProfileStringW
 #undef GetUserDefaultUILanguage
 #undef RegGetValueW
 #undef OpenClipboard
@@ -93,14 +112,78 @@ static BOOL test_move(int x, int y) { pointer = (POINT){x, y}; return TRUE; }
 #undef GetCursorPos
 #undef BitBlt
 
+#if PICKER_PE_MACHINE == IMAGE_FILE_MACHINE_ARM64
+#define NATIVE_ASSET "color-picker-arm64.exe"
+#define OTHER_ASSET "color-picker-x64.exe"
+#define OTHER_MACHINE IMAGE_FILE_MACHINE_AMD64
+#elif PICKER_PE_MACHINE == IMAGE_FILE_MACHINE_AMD64
+#define NATIVE_ASSET "color-picker-x64.exe"
+#define OTHER_ASSET "color-picker-arm64.exe"
+#define OTHER_MACHINE IMAGE_FILE_MACHINE_ARM64
+#else
+#error Unexpected update target
+#endif
+
 static int failures, fixture, transfers;
 static bool corrupt, unknown_size;
-static char digest[65];
-static const char release_notes[] = "## What's new\n\n- Lucide SVG icons\n- Updated settings\n- Download progress and restart\n\nChinese notes: \\u65b0\\u7248\\u66f4\\u65b0\\u8bf4\\u660e";
+static char digest[65], other_digest[65];
+static const char release_notes[] = "### 快捷下载\n\n| Windows | Portable |\n\n### 本次更新\n\n"
+    "- Lucide SVG icons\n- Updated settings\n- Download progress and restart\n\nChinese notes: \\u65b0\\u7248\\u66f4\\u65b0\\u8bf4\\u660e";
 static void check(bool ok, const char *name) {
     printf("%s %s\n", ok ? "PASS" : "FAIL", name); fflush(stdout);
     if (!ok) failures++;
 }
+
+/* Only the COFF Machine word differs. Keep the original payload intact for
+   the real installation tests and never execute the foreign image. */
+static bool make_other_payload(void) {
+    if (!CopyFileW(L"next.bin", L"other.bin", TRUE)) return false;
+    FILE *file = fopen("other.bin", "r+b");
+    if (!file) return false;
+    IMAGE_DOS_HEADER dos;
+    DWORD signature;
+    WORD machine, other = OTHER_MACHINE;
+    bool ok = fread(&dos, sizeof(dos), 1, file) == 1 && dos.e_magic == IMAGE_DOS_SIGNATURE &&
+        fseek(file, dos.e_lfanew, SEEK_SET) == 0 &&
+        fread(&signature, sizeof(signature), 1, file) == 1 && signature == IMAGE_NT_SIGNATURE &&
+        fread(&machine, sizeof(machine), 1, file) == 1 && machine == PICKER_PE_MACHINE &&
+        fseek(file, -(long)sizeof(machine), SEEK_CUR) == 0 && fwrite(&other, sizeof(other), 1, file) == 1;
+    return fclose(file) == 0 && ok && au_sha256_file(L"other.bin", other_digest) == AU_OK &&
+           strcmp(digest, other_digest) != 0;
+}
+
+static bool other_version_matches(const au_version_t *version) {
+    DWORD size = GetFileVersionInfoSizeExW(FILE_VER_GET_NEUTRAL, L"other.bin", NULL);
+    void *block = size ? malloc(size) : NULL;
+    void *root = NULL;
+    UINT bytes;
+    bool ok = block && GetFileVersionInfoExW(FILE_VER_GET_NEUTRAL, L"other.bin", 0, size, block) &&
+              VerQueryValueW(block, L"\\", &root, &bytes) && root && bytes >= sizeof(VS_FIXEDFILEINFO);
+    if (ok) {
+        const VS_FIXEDFILEINFO *v = root;
+        ok = v->dwSignature == VS_FFI_SIGNATURE && v->dwFileType == VFT_APP &&
+             v->dwFileVersionMS == MAKELONG(version->minor, version->major) &&
+             v->dwFileVersionLS == MAKELONG(0, version->patch);
+    }
+    free(block);
+    return ok;
+}
+
+static void check_release_architecture(void) {
+    check(job.release->asset_count == 2 && !strcmp(job.release->assets[0].name, OTHER_ASSET) &&
+          !strcmp(job.asset->name, NATIVE_ASSET) && !strcmp(job.asset->sha256, digest) &&
+          job.ctx->asset_pattern && !strcmp(job.ctx->asset_pattern, NATIVE_ASSET),
+          "a dual-architecture release selects the native asset even when it is listed last");
+    const au_version_t *version = &job.release->ver;
+    check(verify_update_package("next.bin", job.asset, version) == AU_OK,
+          "native PE matches its release digest and version");
+    check(other_version_matches(version), "foreign PE retains a readable matching file version");
+    au_asset_t mislabeled = *job.asset;
+    mislabeled.sha256 = other_digest;
+    check(verify_update_package("other.bin", &mislabeled, version) == AU_ERR_NO_ASSET,
+          "a foreign PE with native filename, correct SHA-256 and matching version is rejected");
+}
+
 au_err_t __wrap_au_http_get_mem(au_ctx_t *ctx, const wchar_t *url, char **out, size_t *len, au_http_meta *meta) {
     (void)ctx; (void)url;
     Sleep(60);
@@ -117,13 +200,20 @@ au_err_t __wrap_au_http_get_mem(au_ctx_t *ctx, const wchar_t *url, char **out, s
     }
     notes[n] = 0;
     char json[8192];
-    snprintf(json, sizeof(json), "[{\"tag_name\":\"%s\",\"draft\":false,\"prerelease\":false,\"body\":\"%s\",\"assets\":[{\"name\":\"color-picker-x64.exe\",\"browser_download_url\":\"https://github.com/Hunlongyu/color-picker/releases/download/%s/color-picker-x64.exe\",\"digest\":\"sha256:%s\"}]}]", version, notes, version, fixture == 3 ? "invalid" : digest);
+    const char *base = "https://github.com/Hunlongyu/color-picker/releases/download";
+    snprintf(json, sizeof(json),
+        "[{\"tag_name\":\"%s\",\"draft\":false,\"prerelease\":false,\"body\":\"%s\",\"assets\":["
+        "{\"name\":\"%s\",\"browser_download_url\":\"%s/%s/%s\",\"digest\":\"sha256:%s\"},"
+        "{\"name\":\"%s\",\"browser_download_url\":\"%s/%s/%s\",\"digest\":\"sha256:%s\"}]}]",
+        version, notes, OTHER_ASSET, base, version, OTHER_ASSET, other_digest,
+        NATIVE_ASSET, base, version, NATIVE_ASSET, fixture == 3 ? "invalid" : digest);
     *len = strlen(json); *out = _strdup(json);
     memset(meta, 0, sizeof(*meta)); meta->status = 200;
     return AU_OK;
 }
 au_err_t __wrap_au_http_get_file(au_ctx_t *ctx, const wchar_t *url, HANDLE target, au_http_meta *meta) {
-    (void)url;
+    const wchar_t *name = wcsrchr(url, L'/');
+    if (!name || wcscmp(name + 1, L"" NATIVE_ASSET)) return AU_ERR_NO_ASSET;
     FILE *file = fopen("next.bin", "rb"); if (!file) return AU_ERR_IO;
     transfers++;
     fseek(file, 0, SEEK_END); uint64_t total = (uint64_t)ftell(file); rewind(file);
@@ -189,23 +279,44 @@ static void wait_for_download(void) {
     check(info.phase == UPDATE_DOWNLOADING && !update_has_notice(),
           "silent download starts without a restart badge");
 }
+static LPARAM hit_center(int hit) {
+    RECT r = physical(bounds(hit));
+    return MAKELPARAM((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+}
 static void click_hit(int hit) {
-    RECT r = physical(bounds(hit)); LPARAM point = MAKELPARAM((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+    LPARAM point = hit_center(hit);
     SendMessageW(app.window, WM_LBUTTONDOWN, MK_LBUTTON, point);
     SendMessageW(app.window, WM_LBUTTONUP, 0, point);
     pump(10);
 }
 static void snapshot(const char *name) {
-    RECT r; GetClientRect(app.window, &r);
+    RECT r, owner, menu;
+    GetWindowRect(app.window, &owner);
+    bool expanded = IsWindowVisible(panel.menu);
+    if (expanded) {
+        GetWindowRect(panel.menu, &menu);
+        UnionRect(&r, &owner, &menu);
+    } else r = owner;
+    OffsetRect(&owner, -r.left, -r.top);
+    if (expanded) OffsetRect(&menu, -r.left, -r.top);
+    OffsetRect(&r, -r.left, -r.top);
     HDC screen = GetDC(app.window), dc = CreateCompatibleDC(screen);
     BITMAPINFO bi = {.bmiHeader = {.biSize = sizeof(BITMAPINFOHEADER), .biWidth = r.right,
         .biHeight = -r.bottom, .biPlanes = 1, .biBitCount = 32, .biCompression = BI_RGB}};
     BYTE *pixels; HBITMAP bitmap = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void **)&pixels, NULL, 0);
     HGDIOBJ old = SelectObject(dc, bitmap);
+    SetViewportOrgEx(dc, owner.left, owner.top, NULL);
     SendMessageW(app.window, WM_PRINT, (WPARAM)dc, PRF_CLIENT | PRF_CHILDREN | PRF_ERASEBKGND);
+    if (expanded) {
+        SetViewportOrgEx(dc, menu.left, menu.top, NULL);
+        IntersectClipRect(dc, 0, 0, menu.right - menu.left, menu.bottom - menu.top);
+        SendMessageW(panel.menu, WM_PRINTCLIENT, (WPARAM)dc, PRF_CLIENT);
+    }
     GdiFlush();
     for (int i = 0; i < r.right * r.bottom; i++) {
-        BYTE blue = pixels[i*4]; pixels[i*4] = pixels[i*4+2]; pixels[i*4+2] = blue; pixels[i*4+3] = 255;
+        BYTE blue = pixels[i*4]; pixels[i*4] = pixels[i*4+2]; pixels[i*4+2] = blue;
+        POINT pt = {i % r.right, i / r.right};
+        pixels[i*4+3] = !expanded || PtInRect(&owner, pt) || PtInRect(&menu, pt) ? 255 : 0;
     }
     check(cui_write_png(name, pixels, r.right, r.bottom, r.right * 4), name);
     SelectObject(dc, old); DeleteObject(bitmap); DeleteDC(dc); ReleaseDC(app.window, screen);
@@ -230,9 +341,16 @@ static void choose_item(const char *text) {
         if (!n->text || strcmp(n->text, text) || n->parent < 0) continue;
         cui_node *item = &panel.ui->nodes[n->parent];
         if (!(item->flags & CUI_NF_INTERACTIVE)) continue;
-        RECT r = physical(item->rect); LPARAM p = MAKELPARAM((r.left + r.right) / 2, (r.top + r.bottom) / 2);
-        SendMessageW(app.window, WM_LBUTTONDOWN, MK_LBUTTON, p);
-        SendMessageW(app.window, WM_LBUTTONUP, 0, p); pump(400); return;
+        HWND target = app.settings ? app.window : panel.menu;
+        RECT r = physical(item->rect);
+        if (target == panel.menu) OffsetRect(&r, -panel.menu_source.left, -panel.menu_source.top);
+        POINT pt = {(r.left + r.right) / 2, (r.top + r.bottom) / 2};
+        RECT client;
+        GetClientRect(target, &client);
+        check(IsWindowVisible(target) && PtInRect(&client, pt), "menu item is visible and inside its host");
+        LPARAM p = MAKELPARAM(pt.x, pt.y);
+        SendMessageW(target, WM_LBUTTONDOWN, MK_LBUTTON, p);
+        SendMessageW(target, WM_LBUTTONUP, 0, p); pump(400); return;
     }
     check(false, "requested CUI menu item exists");
 }
@@ -271,8 +389,7 @@ static void appearance_check(const wchar_t *directory) {
 }
 static void canvas_check(void) {
     cui_input_focus(panel.ui, true);
-    RECT r = physical(bounds(MENU));
-    LPARAM point = MAKELPARAM((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+    LPARAM point = hit_center(MENU);
     SendMessageW(app.window, WM_LBUTTONDOWN, MK_LBUTTON, point);
     check(GetCapture() == app.window, "canvas press captures the mouse");
     ReleaseCapture();
@@ -282,7 +399,7 @@ static void canvas_check(void) {
     cui_focus_id(panel.ui, control_id(MENU));
     input_frame();
     key_tap(VK_TAB, false);
-    check(cui_focused_id(panel.ui) == control_id(HIDE), "Tab moves from settings to hide");
+    check(cui_focused_id(panel.ui) == control_id(PICK), "Tab moves from settings to the pipette");
     cui_focus_id(panel.ui, control_id(MENU));
     input_frame();
     key_tap(VK_RETURN, false);
@@ -300,17 +417,21 @@ static bool pixel_matches(int x, int y, cui_color c) {
 }
 static bool progress_filled(int x) { return pixel_matches(x, 426, accent()); }
 static void check_palette(int field_x, int field_y) {
-    /* Sample the blank space below the title and inside the current field. */
-    check(pixel_matches(104, 34, app.dark ? CUI_RGB(0x252525) : CUI_RGB(0xffffff)) &&
+    /* Sample the top margin and the unoccupied inset of the field. */
+    check(pixel_matches(104, app.settings ? 34 : 4, app.dark ? CUI_RGB(0x252525) : CUI_RGB(0xffffff)) &&
           pixel_matches(field_x, field_y, app.dark ? CUI_RGB(0x383838) : CUI_RGB(0xf6f3f1)),
           app.dark ? "shared dark background and field" : "shared light background and field");
 }
 static void progress_check(void) {
     UpdateInfo saved = info;
-    info.phase = UPDATE_DOWNLOADING; info.percent = 90; input_frame();
+    info.phase = UPDATE_DOWNLOADING;
+    InterlockedExchange(&job.percent, 90); update_progress(); input_frame();
     check(progress_filled(316) && !progress_filled(328), "bar shows 90 percent on first frame");
+    InterlockedExchange(&job.percent, 99); update_progress();
+    check(info.percent == 99 && wcsstr(update_status(), L"校验"), "99 percent switches to verification status");
     info.phase = UPDATE_CANCELED; input_frame();
-    info.phase = UPDATE_DOWNLOADING; info.percent = 10; input_frame();
+    info.phase = UPDATE_DOWNLOADING;
+    InterlockedExchange(&job.percent, 10); update_progress(); input_frame();
     check(progress_filled(44) && !progress_filled(56), "retry starts at the new 10 percent immediately");
     info.phase = UPDATE_READY; info.percent = 100; input_frame();
     check(progress_filled(350), "verified download fills the bar on first frame");
@@ -327,40 +448,140 @@ static const char *value_caption(void) {
     }
     return "";
 }
+static bool panel_rows_fit(void) {
+    RECT client; GetClientRect(app.window, &client);
+    if (client.right != px(panel_width()) || client.bottom != px(app.count ? PANEL_HEIGHT : PANEL_COMPACT_HEIGHT))
+        return false;
+    HRGN shape = CreateRectRgn(0, 0, 0, 0);
+    HRGN expected = CreateRoundRectRgn(0, 0, client.right + 1, client.bottom + 1, px(16), px(16));
+    bool fits = GetWindowRgn(app.window, shape) != ERROR && EqualRgn(shape, expected);
+    DeleteObject(shape); DeleteObject(expected);
+    if (!fits) return false;
+    const int controls[] = {MENU, NOTICE, PICK, FORMAT, QUIT};
+    float end = 0;
+    for (size_t i = 0; i < ARRAYSIZE(controls); i++) {
+        int hit = controls[i];
+        if (hit == NOTICE && !update_has_notice()) continue;
+        cui_rect r = bounds(hit);
+        if (r.x < end || r.y != ROW_Y || r.h != BUTTON_SIZE ||
+            hit_test(hit_center(hit)) != hit) return false;
+        end = r.x + r.w;
+    }
+    if (end > panel_width() || bounds(QUIT).x != bounds(FORMAT).x + bounds(FORMAT).w + 4) return false;
+    for (int i = 0; i < app.count; i++) {
+        cui_rect r = bounds(SWATCH + i);
+        if (r.y != HISTORY_Y || r.h != BUTTON_SIZE || fabsf(r.x - (HISTORY_MARGIN + i * history_width())) > .01f ||
+            fabsf(r.w - history_width()) > .01f || hit_test(hit_center(SWATCH + i)) != SWATCH + i) return false;
+    }
+    return true;
+}
+static void bottom_menu_check(void) {
+    RECT saved, before, pressed, restored;
+    GetWindowRect(app.window, &saved);
+    MONITORINFO monitor = {.cbSize = sizeof(monitor)};
+    GetMonitorInfoW(MonitorFromWindow(app.window, MONITOR_DEFAULTTONEAREST), &monitor);
+    RECT work = monitor.rcWork;
+    SetWindowPos(app.window, NULL, work.left + px(35), work.bottom - px(panel_height()) - px(10),
+                 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    input_frame();
+    GetWindowRect(app.window, &before);
+    RECT field = physical(bounds(FORMAT));
+    POINT at = {(field.left + field.right) / 2, (field.top + field.bottom) / 2};
+    POINT screen = at;
+    ClientToScreen(app.window, &screen);
+    SendMessageW(app.window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(at.x, at.y));
+    GetWindowRect(app.window, &pressed);
+    /* The pointer stays on the same screen pixel even if the host moved. */
+    at = screen;
+    ScreenToClient(app.window, &at);
+    SendMessageW(app.window, WM_LBUTTONUP, 0, MAKELPARAM(at.x, at.y));
+    pump(260);
+    check(EqualRect(&before, &pressed), "pressing the selector near the taskbar leaves the panel in place");
+    RECT opened, menu;
+    GetWindowRect(app.window, &opened);
+    GetWindowRect(panel.menu, &menu);
+    check(popup_active() && IsWindowVisible(panel.menu) && GetFocus() == app.window &&
+          EqualRect(&opened, &before), "a stationary click opens the menu without moving or defocusing the panel");
+    check(menu.bottom == before.top + field.top - px(6) && menu.top >= work.top &&
+          menu.left >= work.left && menu.right <= work.right, "menu opens 6 DIP above the selector inside the work area");
+    snapshot("menu-above.png");
+    if (popup_active()) { key_tap(VK_ESCAPE, false); pump(400); }
+    GetWindowRect(app.window, &restored);
+    check(EqualRect(&before, &restored) && !IsWindowVisible(panel.menu) && !popup_active(),
+          "Escape dismisses the menu and the panel stays put");
+    click_hit(FORMAT);
+    choose_item("HWB");
+    GetWindowRect(app.window, &restored);
+    check(app.format == HWB && restored.top == before.top && !IsWindowVisible(panel.menu),
+          "the last item in an upward menu is clickable without shifting the panel vertically");
+    click_hit(FORMAT);
+    choose_item("HEX");
+    check(app.format == HEX && !IsWindowVisible(panel.menu), "the first item works after changing width");
+    UINT dpi = app.dpi;
+    app.dpi = 144;
+    panel_layout();
+    SetWindowPos(app.window, NULL, work.right - px(panel_width()), work.bottom - px(panel_height()),
+                 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    input_frame();
+    GetWindowRect(app.window, &before);
+    cui_focus_id(panel.ui, cui_make_id(panel.ui, "format"));
+    key_tap(VK_RETURN, false); pump(240);
+    GetWindowRect(panel.menu, &menu);
+    GetWindowRect(app.window, &opened);
+    check(IsWindowVisible(panel.menu) && menu.bottom == before.top + physical(bounds(FORMAT)).top - px(6) &&
+          menu.right <= work.right &&
+          menu.top >= work.top && EqualRect(&opened, &before), "keyboard opens above the bottom right corner at 150% DPI");
+    snapshot("menu-above-150.png");
+    SetFocus(NULL); pump(60);
+    check(!IsWindowVisible(panel.menu) && !popup_active(), "losing focus closes the owned menu");
+    SetFocus(app.window);
+    app.dpi = dpi;
+    panel_layout();
+    SetWindowPos(app.window, NULL, saved.left, saved.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    input_frame();
+}
 static void panel_size_check(void) {
     pump(60);
+    int regions = rounded_regions;
+    input_frame(); input_frame();
+    check(rounded_regions == regions, "painting at unchanged size and DPI reuses the rounded window region");
     RECT client; GetClientRect(app.window, &client);
     int width = panel_width();
     float hex = cui_measure_text(panel.ui, CUI_FONT_BODY, 16, "#DDDDDD", -1).width;
-    check(!app.count && client.bottom == px(PANEL_COMPACT_HEIGHT) && client.right == px(width) &&
-          bounds(FORMAT).w >= ceilf(hex) + SELECT_INSETS && !strcmp(value_caption(), "HEX") && !*panel_value(),
+    check(!app.count && panel_rows_fit() &&
+          bounds(FORMAT).w >= ceilf(hex) + SELECT_INSETS && !strcmp(value_caption(), "HEX") && !*panel.value,
           "empty selector shows HEX without inventing a copyable color");
     snapshot("panel-empty.png");
-    click_hit(FORMAT); pump(250); snapshot("empty-format-open.png"); choose_item("HWB");
+    RECT before, opened, menu;
+    GetWindowRect(app.window, &before);
+    click_hit(FORMAT); pump(250);
+    GetWindowRect(app.window, &opened);
+    GetWindowRect(panel.menu, &menu);
+    check(IsWindowVisible(panel.menu) && EqualRect(&before, &opened) &&
+          menu.top == before.top + physical(bounds(FORMAT)).bottom + px(6),
+          "menu opens 6 DIP below the compact selector without resizing the panel");
+    snapshot("empty-format-open.png"); choose_item("HWB");
     GetClientRect(app.window, &client);
-    check(app.format == HWB && !strcmp(value_caption(), "HWB") && client.right > px(width) && client.bottom == px(PANEL_COMPACT_HEIGHT),
+    check(app.format == HWB && !strcmp(value_caption(), "HWB") && client.right > px(width) && panel_rows_fit(),
           "switching to HWB expands the empty panel horizontally");
     click_hit(FORMAT); choose_item("HEX");
     remember_color(RGB(200, 27, 130)); pump(280);
-    GetClientRect(app.window, &client);
-    check(app.count == 1 && client.right == px(width) && client.bottom == px(PANEL_HEIGHT),
-          "first picked color reveals history without changing width");
+    check(app.count == 1 && panel_width() == width && panel_rows_fit(),
+          "first pick reveals the second row without changing the toolbar width");
+    cui_rect swatch = bounds(SWATCH);
+    check(pixel_matches((int)(swatch.x + swatch.w / 2), HISTORY_Y + BUTTON_SIZE / 2, from_pixel(app.history[0])),
+          "the first swatch displays the picked color on the second row");
     snapshot("panel-first-color.png");
+    bottom_menu_check();
     click_hit(FORMAT); pump(250);
     int previews = 0;
     for (int i = 0; i < panel.ui->node_count; i++)
         if (panel.ui->nodes[i].paint == format_preview) previews++;
     check(previews == FORMAT_COUNT, "one value selector previews all five formats");
     snapshot("format-preview-hex.png");
-    /* The popup casts a shadow on both sides. Compare the two edges, one
-       above the swatch location and one above empty panel space. */
-    int y = px(101), x = px(HISTORY_MARGIN);
-    check(!memcmp(panel.pixels + 4 * (y * client.right + x),
-                  panel.pixels + 4 * (y * client.right + client.right - x - 1), 3),
-          "the popup leaves no sliver of the history strip");
     /* Start keyboard navigation on HEX even if the desktop pointer happened
        to be over a different item when the popup appeared. */
-    SendMessageW(app.window, WM_MOUSEMOVE, 0, MAKELPARAM(px(45), px(97)));
+    SendMessageW(panel.menu, WM_MOUSEMOVE, 0, MAKELPARAM(px(37), px(20)));
     input_frame();
     key_tap(VK_DOWN, false); key_tap(VK_RETURN, false); pump(350);
     check(app.format == HSL && !strcmp(value_caption(), "hsl(324.3, 76.2%, 44.5%)"),
@@ -380,14 +601,12 @@ static void panel_size_check(void) {
         click_hit(FORMAT); choose_item(options[i]);
         GetClientRect(app.window, &client);
         cui_rect format = cui_get_rect(panel.ui, cui_make_id(panel.ui, "format"));
-        float text = cui_measure_text(panel.ui, CUI_FONT_BODY, 16, panel_value(), -1).width;
+        float text = cui_measure_text(panel.ui, CUI_FONT_BODY, 16, panel.value, -1).width;
         float max_text = cui_measure_text(panel.ui, CUI_FONT_BODY, 16, longest[i], -1).width;
-        int expected = max(PANEL_MIN_WIDTH, (int)ceilf(max_text) + 2 * ROW_SIDE + SELECT_INSETS);
-        check(app.format == i && client.right == px(expected) && client.bottom == px(PANEL_HEIGHT) &&
-              !strcmp(value_caption(), panel_value()) && format.w >= text + SELECT_INSETS &&
-              bounds(PICK).x + bounds(PICK).w <= format.x && format.x + format.w <= bounds(COPY).x &&
-              bounds(COPY).x + bounds(COPY).w <= (float)client.right * 96.f / app.dpi - 7,
-              "the read-only value selector fits between the pipette and copy button in each format");
+        check(app.format == i && panel_rows_fit() && !strcmp(value_caption(), panel.value) &&
+              format.w >= ceilf(max(text, max_text)) + SELECT_INSETS &&
+              bounds(PICK).x + bounds(PICK).w <= format.x && format.x + format.w <= bounds(QUIT).x,
+              "each format fits between the pipette and close button at its longest value");
         snapshot(names[i]);
         int before = client.right;
         COLORREF original = app.color;
@@ -402,15 +621,19 @@ static void panel_size_check(void) {
     check(client.right == px(PANEL_WIDTH), "settings retains its full width");
     click_hit(MENU); GetClientRect(app.window, &client);
     check(client.right == px(width), "return from settings restores the selected format width");
-    RECT r = physical(bounds(SWATCH)); LPARAM point = MAKELPARAM((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+    allow_clipboard = true;
+    wcscpy(copied, L"unchanged");
+    LPARAM point = hit_center(SWATCH);
     SendMessageW(app.window, WM_RBUTTONDOWN, MK_RBUTTON, point);
     SendMessageW(app.window, WM_RBUTTONUP, 0, point);
     GetClientRect(app.window, &client);
-    check(!app.count && panel.history_removed_count && client.bottom == px(PANEL_HEIGHT),
-          "last color stays visible during deletion animation");
+    check(!app.count && panel.history_removed_count && client.right == px(width) &&
+          client.bottom == px(PANEL_HEIGHT) && !wcscmp(copied, L"unchanged"),
+          "right-click deletes without copying and leaves room for the outgoing swatch");
+    allow_clipboard = false;
     pump(300); GetClientRect(app.window, &client);
-    check(!app.count && !panel.history_removed_count && client.bottom == px(PANEL_COMPACT_HEIGHT),
-          "history row collapses after last deletion finishes");
+    check(!app.count && !panel.history_removed_count && client.right == px(width) && panel_rows_fit(),
+          "last deletion collapses the history row without changing the toolbar width");
     snapshot("panel-empty-after-delete.png");
     cui_texture old_icons[ICON_COUNT];
     memcpy(old_icons, panel.icons, sizeof(old_icons));
@@ -419,7 +642,7 @@ static void panel_size_check(void) {
           "failed DPI change retains the complete previous icon set");
     failing_icon = -1;
     panel_layout(); pump(50); GetClientRect(app.window, &client);
-    check(panel.icon_size == 72 && client.right == px(width) && client.bottom == px(PANEL_COMPACT_HEIGHT),
+    check(panel.icon_size == 72 && client.right == px(width) && panel_rows_fit(),
           "HEX panel scales at 150 percent DPI");
     snapshot("panel-empty-150.png");
     app.dpi = 96; app.has_color = false; refresh_value(); panel_layout(); pump(50);
@@ -434,26 +657,66 @@ static bool history_saved(void) {
     }
     return !wcscmp(saved, expected);
 }
+static void repeated_pick_check(void) {
+    allow_clipboard = true;
+    int writes = history_writes, narrow = panel_history_capacity();
+    /* Deleting the last swatch can leave its value in the unused first slot. */
+    COLORREF first = app.history[0];
+    remember_color(first);
+    check(app.count == 1 && app.has_color && app.history[0] == first && history_writes == writes + 1 && history_saved(),
+          "empty history accepts the previous first color again");
+
+    app.format = HWB;
+    for (int i = 1; i <= narrow; i++) remember_color(RGB(i, 0, 0));
+    remember_color(RGB(0, 0, 0)); pump(280);
+    COLORREF newest[HISTORY_MAX];
+    memcpy(newest, app.history, sizeof(newest));
+    int count = app.count;
+    writes = history_writes;
+    click_hit(SWATCH + 1);
+    check(app.color == newest[1], "selecting a different swatch leaves the latest pick at the front");
+    wchar_t expected[96]; color_text(newest[0], HWB, expected);
+    remember_color(newest[0]);
+    check(app.color == newest[0] && !wcscmp(copied, expected) && panel.history_progress == 1.f &&
+          app.count == count && !memcmp(app.history, newest, count * sizeof(COLORREF)) && history_writes == writes,
+          "picking the first color restores and copies it without reordering, animation or an INI write");
+
+    start_picker(); picker_key('C');
+    if (picker_active()) SendMessageW(pick.window, WM_KEYDOWN, VK_RETURN, 0);
+    pump(50);
+    check(count > narrow && app.format == HEX && app.count == narrow && panel_rows_fit() && !wcscmp(copied, L"#000000") &&
+          !memcmp(app.history, newest, narrow * sizeof(COLORREF)) && history_writes == writes + 1 && history_saved(),
+          "picking the first color in a narrower format saves the trim and copies the new format");
+
+    WritePrivateProfileStringW(L"history", L"colors", NULL, app.ini);
+    reject_history_write = true; save_history(false); reject_history_write = false;
+    check(!history_saved(), "failed silent history save leaves the INI out of date");
+    writes = history_writes;
+    remember_color(newest[0]); remember_color(newest[0]);
+    check(history_writes == writes + 1 && history_saved(), "identical picks retry a failed save only until it succeeds");
+    allow_clipboard = false;
+}
 static void history_capacity_check(void) {
-    const COLORREF swatches[] = {RGB(108,88,179), RGB(158,89,185), RGB(207,90,143), RGB(231,102,106),
-        RGB(240,144,96), RGB(239,183,97), RGB(218,204,114), RGB(166,191,130), RGB(107,170,151),
-        RGB(98,159,178), RGB(96,134,176), RGB(8,127,112)};
+    /* Seed the README palettes in reverse order. New picks appear on the left. */
+    const COLORREF swatches[] = {RGB(81,230,207), RGB(44,209,229), RGB(56,173,251), RGB(79,134,255),
+        RGB(99,102,252), RGB(128,92,255), RGB(166,92,242), RGB(204,86,215), RGB(232,77,174),
+        RGB(250,75,139), RGB(255,104,111), RGB(255,138,101)};
     int narrow = panel_history_capacity();
     click_hit(FORMAT); choose_item("HWB");
     int wide = panel_history_capacity();
     for (int i = 0; i < HISTORY_MAX; i++) remember_color(swatches[i]);
     pump(280);
     cui_rect last = bounds(SWATCH + app.count - 1);
-    check(narrow < wide && app.count == wide && last.w >= SWATCH_SIZE &&
+    check(narrow == 6 && narrow < wide && app.count == wide && panel_rows_fit() &&
           fabsf(last.x + last.w - (panel_width() - HISTORY_MARGIN)) < .01f && history_saved(),
-          "wide history fills all slots between the two margins");
+          "wider formats fit more swatches between equal history margins");
     snapshot("history-hwb.png");
     COLORREF newest[HISTORY_MAX];
     memcpy(newest, app.history, sizeof(newest));
     click_hit(MENU); click_hit(MENU);
     check(app.count == wide, "opening settings leaves the active format's history intact");
     click_hit(FORMAT); choose_item("HEX");
-    check(app.count == narrow && !memcmp(app.history, newest, narrow * sizeof(COLORREF)) && history_saved(),
+    check(app.count == narrow && panel_rows_fit() && !memcmp(app.history, newest, narrow * sizeof(COLORREF)) && history_saved(),
           "narrowing removes only the oldest colors from memory and INI");
     snapshot("history-hex.png");
     remember_color(newest[2]);
@@ -467,13 +730,18 @@ static void history_capacity_check(void) {
     click_hit(FORMAT); choose_item("HWB");
     check(app.count == narrow && history_saved(), "widening leaves discarded colors out of history");
     for (int i = 0; i < HISTORY_MAX; i++) remember_color(swatches[i]);
+    allow_clipboard = true;
+    wcscpy(copied, L"unchanged");
     start_picker(); picker_key('C'); cancel_picker();
-    check(app.format == HWB && app.count == wide && history_saved(), "canceling a format preview does not prune history");
+    check(app.format == HWB && app.count == wide && history_saved() && !wcscmp(copied, L"unchanged"),
+          "canceling a format preview preserves history and the clipboard");
     start_picker(); picker_key('C');
     if (picker_active()) SendMessageW(pick.window, WM_KEYDOWN, VK_RETURN, 0);
     pump(280);
     check(app.format == HEX && app.count == narrow && app.history[0] == RGB(0, 0, 0) && history_saved(),
           "confirming the picker format applies its capacity before inserting the color");
+    check(!wcscmp(copied, L"#000000"), "confirming a pick automatically copies its final format");
+    allow_clipboard = false;
     click_hit(FORMAT); choose_item("HWB");
     for (int i = 0; i < HISTORY_MAX; i++) remember_color(swatches[i]);
     click_hit(MENU); click_hit(FORMAT); choose_item("RGB");
@@ -506,7 +774,7 @@ static void alignment_check(void) {
         for (int i = 0; i < FORMAT_COUNT; i++) {
             app.format = i; refresh_value(); input_frame();
             RECT client; GetClientRect(app.window, &client);
-            check(client.right == px(panel.format_widths[i]), "format width scales with DPI");
+            check(panel_rows_fit() && client.right == px(panel_width()), "toolbar and history rows scale together across DPI changes");
         }
         app.format = HEX; panel_set_value(L"#477C74"); input_frame();
         char name[64];
@@ -520,6 +788,7 @@ static bool icon_highlighted(int hit) {
     RECT r = physical(bounds(hit)), client;
     GetClientRect(app.window, &client);
     if (!panel.pixels || r.right > client.right || r.bottom > client.bottom) return false;
+    if (hit == FORMAT) r.left = r.right - px(30);
     cui_color c = accent();
     /* Ignore the keyboard focus outline and allow antialiasing on thin strokes. */
     for (int y = r.top + px(5); y < r.bottom - px(5); y++) {
@@ -531,7 +800,7 @@ static bool icon_highlighted(int hit) {
     return false;
 }
 static void icon_hover_check(void) {
-    const int hits[] = {MENU, HIDE, QUIT, PICK, COPY};
+    const int hits[] = {MENU, PICK, QUIT};
     for (size_t i = 0; i < ARRAYSIZE(hits); i++) {
         int hit = hits[i];
         cui_rect r = bounds(hit);
@@ -540,7 +809,6 @@ static void icon_hover_check(void) {
         input_frame();
         check(icon_highlighted(hit) && pixel_matches((int)r.x + 4, y, surface()),
               "hover tints the icon and leaves the panel background unchanged");
-        if (hit == COPY) snapshot(app.dark ? "copy-hover-dark.png" : "copy-hover-light.png");
         if (hit == MENU && app.dark) snapshot("settings-icon-hover.png");
         SendMessageW(app.window, WM_MOUSELEAVE, 0, 0);
         input_frame();
@@ -552,38 +820,37 @@ static void copy_feedback_check(void) {
     bool dark = app.dark;
     app.dark = true;
     allow_clipboard = true;
-    panel_set_value(L"#477C74"); panel_refresh(); input_frame();
-    check(!panel.copied_until && !icon_highlighted(COPY), "clipboard icon starts idle without highlight");
+    COLORREF original[HISTORY_MAX];
+    memcpy(original, app.history, sizeof(original));
+    int count = app.count;
+    wchar_t expected[96]; color_text(original[1], app.format, expected);
+    panel_refresh(); input_frame();
+    check(!panel.copied_until && !icon_highlighted(FORMAT), "selector starts with a neutral chevron");
     snapshot("copy-idle.png");
     icon_hover_check();
-    check_palette(43, 48);
-    click_hit(COPY);
+    check_palette((int)bounds(FORMAT).x + 6, ROW_Y + BUTTON_SIZE / 2);
+    click_hit(SWATCH + 1);
     ULONGLONG first = panel.copied_until;
-    check(first > GetTickCount64() && !wcscmp(copied, L"#477C74"), "successful clipboard write shows the arrow");
+    check(first > GetTickCount64() && !wcscmp(copied, expected) && app.color == original[1] &&
+          app.count == count && !memcmp(app.history, original, count * sizeof(COLORREF)) && history_saved(),
+          "one click selects and copies a history color without reordering history");
     snapshot("copy-success.png");
-    check(icon_highlighted(COPY), "successful copy highlights the arrow in dark mode");
-    pump(80); click_hit(COPY);
+    check(icon_highlighted(FORMAT), "successful copy shows an accented check in dark mode");
+    pump(80); click_hit(SWATCH + 1);
     check(panel.copied_until > first, "a second successful copy extends the feedback");
     pump(COPY_FEEDBACK_MS + 100);
-    check(!panel.copied_until && !icon_highlighted(COPY), "idle CUI wakeup restores the plain clipboard");
+    check(!panel.copied_until && !icon_highlighted(FORMAT), "idle CUI wakeup restores the chevron");
     snapshot("copy-restored.png");
     app.dark = false; panel_refresh(); input_frame();
-    check(!icon_highlighted(COPY), "plain clipboard stays neutral in light mode");
+    check(!icon_highlighted(FORMAT), "idle chevron stays neutral in light mode");
     icon_hover_check();
-    click_hit(COPY); snapshot("copy-success-light.png");
-    check(icon_highlighted(COPY), "successful copy highlights the arrow in light mode");
-    reject_write = true; click_hit(COPY);
-    check(!panel.copied_until && !copied[0] && !icon_highlighted(COPY), "rejected clipboard write clears previous success");
+    click_hit(SWATCH); snapshot("copy-success-light.png");
+    check(icon_highlighted(FORMAT), "successful copy shows an accented check in light mode");
+    reject_write = true; click_hit(SWATCH);
+    check(!panel.copied_until && !copied[0] && !icon_highlighted(FORMAT), "rejected clipboard write clears previous success");
     reject_write = false;
-    panel_set_value(L""); click_hit(COPY);
+    panel_set_value(L""); key_tap('C', true);
     check(!panel.copied_until, "empty value never shows success");
-    RECT r = physical(bounds(SWATCH));
-    LPARAM point = MAKELPARAM((r.left + r.right) / 2, (r.top + r.bottom) / 2);
-    SendMessageW(app.window, WM_LBUTTONDBLCLK, MK_LBUTTON, point);
-    SendMessageW(app.window, WM_LBUTTONUP, 0, point); pump(30);
-    check(panel.copied_until && copied[0], "double-clicking history keeps feedback after mouse release");
-    click_hit(SWATCH + 1);
-    check(!panel.copied_until, "changing the color clears the feedback");
     allow_clipboard = false;
     app.dark = dark; refresh_value(); panel_layout(); input_frame();
 }
@@ -592,22 +859,24 @@ static void controls_check(void) {
     cui_set_platform(panel.ui, &platform);
     allow_clipboard = true;
     wchar_t expected[96]; color_text(app.color, app.format, expected);
-    char original[96]; strcpy(original, panel_value());
+    char original[96]; strcpy(original, panel.value);
     click_hit(FORMAT); key_tap(VK_ESCAPE, false); pump(350);
     key_tap('A', true); type_text(L"#123456 颜色值 Ω"); key_tap('V', true);
     key_tap(VK_BACK, false); key_tap(VK_DELETE, false); key_tap('X', true);
-    check(!strcmp(panel_value(), original) && !strcmp(value_caption(), original),
+    check(!strcmp(panel.value, original) && !strcmp(value_caption(), original),
           "typing, paste, deletion and cut cannot change the read-only color");
     key_tap('C', true);
     check(!wcscmp(copied, expected) && panel.copied_until, "Ctrl+C copies the displayed value with feedback");
     click_hit(FORMAT); pump(250);
-    check(popup_active() && panel.menu_extent, "main CUI dropdown opens beyond compact panel");
+    check(popup_active() && IsWindowVisible(panel.menu), "main CUI dropdown opens beyond compact panel");
     snapshot("main-format-open.png");
     choose_item("HWB");
     RECT client; GetClientRect(app.window, &client);
     check(app.format == HWB && client.bottom == px(PANEL_HEIGHT), "mouse selects last option and compact window size returns");
-    color_text(app.color, HWB, expected); click_hit(COPY);
-    check(!wcscmp(copied, expected) && !strcmp(value_caption(), panel_value()), "copy uses the new format without menu labels");
+    check(!panel.copied_until, "changing format clears stale copy feedback");
+    color_text(app.history[1], HWB, expected); click_hit(SWATCH + 1);
+    check(!wcscmp(copied, expected) && !strcmp(value_caption(), panel.value),
+          "history click copies the new format without menu labels");
     allow_clipboard = false;
     click_hit(FORMAT); key_tap(VK_ESCAPE, false); pump(400);
     check(!popup_active() && IsWindowVisible(app.window), "Escape dismisses dropdown without hiding panel");
@@ -668,11 +937,14 @@ int wmain(int argc, wchar_t **argv) {
     bool exit_install = argc > 2 && !wcscmp(argv[2], L"--exit-install");
     if (exit_install) {
         swprintf(app.ini, MAX_PATH, L"%ls\\color-picker.ini", argv[1]);
+        WritePrivateProfileStringW(L"settings", L"closeToTray", L"1", app.ini);
         WritePrivateProfileStringW(L"history", L"colors",
             L"#102030,#112233,#223344,#334455,#445566,#556677,#667788,#778899,#8899AA,#99AABB,#AABBCC,#DDEEFF", app.ini);
     }
     check(load_settings() && silent_updates_enabled() && !update_check_delay(),
           "fresh preferences enable automatic and silent updates");
+    check(app.close_to_tray == exit_install, exit_install ? "close-to-tray preference loads at startup"
+                                                         : "close exits by default");
     appearance_check(argv[1]);
     wcscpy(app.hotkey, L"Ctrl+Shift+F8");
     INITCOMMONCONTROLSEX controls = {sizeof(controls), ICC_WIN95_CLASSES}; InitCommonControlsEx(&controls);
@@ -683,7 +955,11 @@ int wmain(int argc, wchar_t **argv) {
     if (!panel_init()) return 3;
     panel_ready = true;
     check(au_sha256_file(L"next.bin", digest) == AU_OK, "fixture SHA-256 computed");
+    bool other_ready = make_other_payload();
+    check(other_ready, "native PE machine confirmed and foreign fixture SHA-256 recomputed");
+    if (!other_ready) return 1;
     if (exit_install) {
+        DeleteFileW(L"other.bin");
         check(app.count == panel_history_capacity() && app.history[0] == RGB(16,32,48) && history_saved(),
               "startup trims saved history to the measured default format width");
         start_update(false);
@@ -694,11 +970,13 @@ int wmain(int argc, wchar_t **argv) {
               "automatic check downloads and verifies once without opening UI");
         show_panel(); pump(120); snapshot("panel-update-badge.png"); click_hit(NOTICE);
         check(app.update_view && wcsstr(update_status(), L"退出"), "ready badge opens exit installation details");
-        snapshot("ready-silent.png"); click_hit(MENU); click_hit(MENU); click_hit(HIDE);
-        check(!IsWindowVisible(app.window) && update_has_notice() && !job.closing,
-              "hiding to tray leaves the ready update pending");
-        SendMessageW(app.window, WM_CLOSE, 0, 0);
-        check(!IsWindow(app.window) && job.closing, "normal quit tears down the window before installation");
+        snapshot("ready-silent.png"); click_hit(MENU); click_hit(MENU); click_hit(QUIT);
+        check(IsWindow(app.window) && !IsWindowVisible(app.window) && update_has_notice() && !job.closing,
+              "close-to-tray leaves the ready update pending");
+        show_panel(); pump(60); click_hit(MENU);
+        check(app.settings && update_has_notice(), "settings can reopen while a verified update is pending");
+        SendMessageW(app.window, MSG_EXIT, 0, 0);
+        check(!IsWindow(app.window) && job.closing, "explicit tray exit from settings still proceeds to installation");
         if (failures) return 1;
         panel_destroy(); update_shutdown();
         check(false, "normal exit must install the verified update");
@@ -707,24 +985,45 @@ int wmain(int argc, wchar_t **argv) {
     hotkey_check();
     canvas_check();
     panel_size_check();
+    repeated_pick_check();
     history_capacity_check();
     alignment_check();
     copy_feedback_check();
     controls_check();
     snapshot("panel.png");
-    check_palette(43, 48);
+    check_palette((int)bounds(FORMAT).x + 6, ROW_Y + BUTTON_SIZE / 2);
     click_hit(MENU); snapshot("settings-light.png");
-    check_palette(180, 87);
+    check_palette(174, 85);
     check(panel_height() == SETTINGS_HEIGHT && cui_get_rect(panel.ui, control_id(SHORTCUT)).w > 100,
           "settings expands and shows CUI shortcut input");
     system_light = 0;
     refresh_appearance(); panel_refresh(); snapshot("settings-dark.png");
-    check_palette(180, 87);
-    check(pixel_matches(28, 79, CUI_RGB(0x2e2e2e)), "dark settings cards retain their neutral fill");
+    check_palette(174, 85);
+    check(pixel_matches(28, 62, CUI_RGB(0x2e2e2e)), "dark settings cards retain their neutral fill");
     system_language = MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US); system_light = 0;
     refresh_appearance(); panel_refresh(); snapshot("settings-dark-en.png");
     system_language = MAKELANGID(LANG_CHINESE, SUBLANG_CHINESE_SIMPLIFIED); system_light = 1;
     refresh_appearance(); panel_refresh();
+    check(!app.close_to_tray && !wcscmp(tooltip(QUIT), L"返回主界面"), "settings close describes navigation");
+    click_hit(QUIT);
+    check(IsWindowVisible(app.window) && !app.settings && !app.update_view && !job.closing &&
+          panel_rows_fit() && !wcscmp(tooltip(QUIT), L"退出软件"),
+          "settings close returns to the visible picker in default exit mode");
+    click_hit(MENU);
+    click_hit(CLOSE_TO_TRAY);
+    check(app.close_to_tray && GetPrivateProfileIntW(L"settings", L"closeToTray", 0, app.ini) == 1,
+          "settings persists close-to-tray mode");
+    SendMessageW(app.window, WM_SYSCOMMAND, SC_CLOSE, 0); pump(10);
+    check(IsWindowVisible(app.window) && !app.settings && !app.update_view && !job.closing &&
+          panel_rows_fit() && !wcscmp(tooltip(QUIT), L"最小化到托盘"),
+          "system close from settings returns to the visible picker even in tray mode");
+    click_hit(QUIT);
+    check(IsWindow(app.window) && !IsWindowVisible(app.window) && !job.closing,
+          "main panel close hides the picker without quitting in tray mode");
+    show_panel(); pump(60); click_hit(MENU);
+    click_hit(CLOSE_TO_TRAY);
+    check(!app.close_to_tray && GetPrivateProfileIntW(L"settings", L"closeToTray", 1, app.ini) == 0,
+          "settings restores exit-on-close mode");
     click_hit(AUTO_UPDATE);
     check(!app.auto_update && app.silent_update && !silent_updates_enabled(), "auto off suspends silent preference");
     click_hit(SILENT_UPDATE);
@@ -756,10 +1055,16 @@ int wmain(int argc, wchar_t **argv) {
     fixture = 0; ShowWindow(app.window, SW_HIDE); start_update(false); settle();
     check(info.phase == UPDATE_AVAILABLE && !IsWindowVisible(app.window) && !app.settings && transfers == 0,
           "startup check marks update without showing panel or downloading");
-    check(!update_has_notice() && update_can_view() && wcsstr(info.notes, L"新版更新说明"),
+    if (!job.release || !job.asset) return 1;
+    check_release_architecture();
+    DeleteFileW(L"other.bin");
+    check(info.notes && !strncmp(info.notes, "- Lucide", 8) && !release_text(NULL)
+          && !strcmp(release_text("plain notes"), "plain notes"), "plain-text notes skip the download table");
+    check(!update_has_notice() && update_can_view() && info.notes && strstr(info.notes, "新版更新说明"),
           "release notes are available in settings without a premature badge");
     show_panel(); snapshot("panel-update-available.png");
-    check(hit_test(MAKELPARAM(px(46), px(16))) == NONE, "hidden badge leaves the title bar draggable beside Settings");
+    check(panel_rows_fit() && !visible_hit(NOTICE) && bounds(PICK).x == bounds(MENU).x + bounds(MENU).w,
+          "no space is reserved for a hidden update badge");
     click_hit(MENU); click_hit(CHECK_UPDATE);
     check(app.update_view && cui_get_rect(panel.ui, cui_make_id(panel.ui, "release-notes")).h > 0,
           "settings opens CUI release notes");
@@ -787,10 +1092,9 @@ int wmain(int argc, wchar_t **argv) {
     settle(); check(info.phase == UPDATE_READY && info.percent == 100, "verified download waits for restart action");
     check(update_has_notice() && !wcscmp(action_label(), L"重启安装"), "ready state offers explicit restart");
     click_hit(MENU); click_hit(MENU); snapshot("panel-update-badge.png");
-    check(hit_test(MAKELPARAM(px(16), px(16))) == MENU &&
-          hit_test(MAKELPARAM(px(46), px(16))) == NOTICE &&
-          hit_test(MAKELPARAM(px(panel_width() - 76), px(16))) == NONE,
-          "verified update sits directly beside Settings and frees its old title bar position");
+    check(panel_rows_fit() && bounds(NOTICE).x == bounds(MENU).x + bounds(MENU).w &&
+          bounds(PICK).x == bounds(NOTICE).x + bounds(NOTICE).w,
+          "verified update sits between settings and the pipette on the same row");
     click_hit(NOTICE);
     check(app.update_view, "verified update badge opens release notes");
     snapshot("update-ready.png");
@@ -838,8 +1142,12 @@ int wmain(int argc, wchar_t **argv) {
     update_shutdown();
     check(GetFileAttributesW(temp) == INVALID_FILE_ATTRIBUTES, "manual mode never replaces the EXE on quit");
     start_update(true); settle(); update_action(); pump(30);
-    check(!update_close(), "exit cancels worker before destroying its context"); settle();
-    check(!IsWindow(app.window), "window exits after cancellation completes");
+    check(update_busy() && app.update_view && !app.close_to_tray, "worker is active in update details");
+    click_hit(QUIT);
+    check(IsWindowVisible(app.window) && !app.settings && !app.update_view && !job.closing && update_busy(),
+          "closing update details returns to the picker without interrupting the download");
+    click_hit(QUIT); settle();
+    check(!IsWindow(app.window), "default close exits after worker cancellation completes");
     panel_destroy(); update_shutdown(); CloseDesktop(desktop);
     printf("Failures: %d\n", failures); return failures ? 1 : 0;
 }

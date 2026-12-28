@@ -1,5 +1,31 @@
 # 更新日志
 
+## v0.5.0
+
+新增 Windows ARM64 版。取色和点击历史色块都会自动复制，靠近屏幕底部时也能就近展开格式菜单。
+
+### 快捷下载
+
+| 操作系统 | 下载 |
+| --- | --- |
+| Windows 10 / 11 | [![便携版 x64](https://img.shields.io/badge/Portable-x64-267A9A?style=flat-square)](https://github.com/Hunlongyu/color-picker/releases/download/v0.5.0/color-picker-x64.exe)<br>[![便携版 ARM64](https://img.shields.io/badge/Portable-ARM64-22856B?style=flat-square)](https://github.com/Hunlongyu/color-picker/releases/download/v0.5.0/color-picker-arm64.exe) |
+
+Intel 和 AMD 电脑通常选 **x64**，骁龙等 Windows on Arm 电脑选 **ARM64**。两个版本都是单文件便携版，下载后双击即可运行。[SHA-256 校验值](https://github.com/Hunlongyu/color-picker/releases/download/v0.5.0/checksums.txt)
+
+### 本次更新
+
+- 新增原生 Windows ARM64 版。自动更新会选择与当前程序架构一致的文件，安装前校验文件摘要、架构和版本。
+- 主界面改为两行。取色后自动复制，点击历史色块也会复制当前格式的色值。没有历史时收起第二行。
+- 修复窗口靠近屏幕底部时下拉菜单消失、主窗口上移的问题。菜单会在色值框上方或下方就近展开。
+- 关闭设置或更新详情页会回到主界面。主界面的关闭按钮默认退出程序，可在「设置 → 常规」中开启「关闭时最小化到托盘」。
+- 减小程序体积，减少界面重绘和重复取色时的配置写入。
+
+在 ARM 电脑上从 x64 切换到 ARM64 时，请先关闭旧版的开机启动并退出旧版，将 ARM64 文件放到原目录即可沿用配置和历史。需要开机启动时，再从新版本的托盘菜单开启。
+
+### What's new
+
+Native Windows ARM64 support joins x64. The compact panel copies colors on pick or history click. The format menu stays beside the field near screen edges. Closing Settings returns to the picker. Closing the main panel quits by default, with an optional minimize-to-tray setting.
+
 ## v0.4.0
 
 **如需保留完整历史，请在升级前备份程序旁的 `color-picker.ini`。** 新版只保留当前面板能显示的一行颜色。启动或切换到较窄的格式时，超出的旧颜色会被删除。

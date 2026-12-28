@@ -4,22 +4,28 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <wchar.h>
-#if !defined(_M_X64) && !defined(__x86_64__)
-#error The release asset targets Windows x64.
+#if defined(_M_ARM64EC) || defined(__arm64ec__)
+#error ARM64EC is not a native ARM64 release target.
+#elif defined(_M_ARM64) || defined(__aarch64__)
+#define PICKER_PE_MACHINE IMAGE_FILE_MACHINE_ARM64
+#elif defined(_M_X64) || defined(__x86_64__)
+#define PICKER_PE_MACHINE IMAGE_FILE_MACHINE_AMD64
+#else
+#error Build Color Picker for Windows x64 or ARM64.
 #endif
 
-enum { PANEL_WIDTH = 372, PANEL_MIN_WIDTH = 208, PANEL_HEIGHT = 129, PANEL_COMPACT_HEIGHT = 84,
+enum { PANEL_WIDTH = 372, PANEL_COMPACT_HEIGHT = 46, PANEL_HEIGHT = 84,
        SETTINGS_HEIGHT = 632, UPDATE_HEIGHT = 488, HISTORY_MAX = 12 };
 enum Format { HEX, HSL, RGB_FORMAT, CMYK, HWB, FORMAT_COUNT };
 enum Language { LANGUAGE_SYSTEM, LANGUAGE_ZH, LANGUAGE_EN };
 enum Theme { THEME_SYSTEM, THEME_LIGHT, THEME_DARK };
-enum { MSG_TRAY = WM_APP + 1, MSG_UPDATE, MSG_SHOW, MSG_UPDATE_PROGRESS, MSG_PANEL_ACTION, MSG_PANEL_REFRESH };
+enum { MSG_TRAY = WM_APP + 1, MSG_UPDATE, MSG_SHOW, MSG_UPDATE_PROGRESS, MSG_PANEL_ACTION, MSG_PANEL_REFRESH, MSG_EXIT };
 typedef struct {
     HINSTANCE instance;
     HWND window;
     UINT dpi;
     UINT last_update_check;
-    bool english, dark, auto_update, silent_update, settings, update_view, has_color;
+    bool english, dark, auto_update, silent_update, close_to_tray, settings, update_view, has_color;
     int format, default_format, count, hotkey_id;
     int language, theme;
     COLORREF color, history[HISTORY_MAX];
@@ -48,18 +54,18 @@ void refresh_value(void);
 void copy_value(void);
 bool copy_text(const char *utf8);
 void panel_set_value(const wchar_t *text);
-const char *panel_value(void);
 bool panel_init(void);
 void panel_layout(void);
 void panel_refresh(void);
+void panel_refresh_controls(void);
 int panel_height(void);
 int panel_width(void);
+void panel_set_settings(bool open);
 void panel_open_updates(void);
-void panel_update_changed(void);
 int panel_history_capacity(void);
 void panel_animate_history(int previous_index, int next_count);
 void panel_destroy(void);
-bool panel_message(UINT message, WPARAM w, LPARAM l, LRESULT *result);
+bool panel_message(HWND source, UINT message, WPARAM w, LPARAM l, LRESULT *result);
 void start_picker(void);
 void picker_key(UINT key);
 bool picker_active(void);
@@ -72,7 +78,7 @@ typedef struct {
     enum UpdatePhase phase;
     int percent;
     wchar_t version[64];
-    wchar_t *notes;
+    char *notes; /* Read-only UTF-8 owned by the current release. */
 } UpdateInfo;
 const UpdateInfo *update_info(void);
 const wchar_t *update_status(void);
@@ -86,7 +92,6 @@ void start_update(bool manual);
 void update_finished(void);
 void update_progress(void);
 void update_action(void);
-void update_destroy(void);
 bool update_busy(void);
 bool update_close(void);
 void update_shutdown(void);

@@ -1,3 +1,4 @@
+#include "app.h"
 #include "update_verify.h"
 #include "au_internal.h"
 #include <winver.h>
@@ -5,7 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-static bool x64_executable(HANDLE file) {
+static bool native_executable(HANDLE file) {
     IMAGE_DOS_HEADER dos;
     IMAGE_NT_HEADERS64 pe;
     DWORD n;
@@ -15,7 +16,7 @@ static bool x64_executable(HANDLE file) {
     LARGE_INTEGER offset = {.QuadPart = dos.e_lfanew};
     return SetFilePointerEx(file, offset, NULL, FILE_BEGIN) &&
            ReadFile(file, &pe, sizeof(pe), &n, NULL) && n == sizeof(pe) &&
-           pe.Signature == IMAGE_NT_SIGNATURE && pe.FileHeader.Machine == IMAGE_FILE_MACHINE_AMD64 &&
+           pe.Signature == IMAGE_NT_SIGNATURE && pe.FileHeader.Machine == PICKER_PE_MACHINE &&
            (pe.FileHeader.Characteristics & IMAGE_FILE_EXECUTABLE_IMAGE) &&
            !(pe.FileHeader.Characteristics & IMAGE_FILE_DLL) &&
            pe.FileHeader.SizeOfOptionalHeader >= sizeof(pe.OptionalHeader) &&
@@ -71,7 +72,7 @@ au_err_t verify_update_package(const char *package, const au_asset_t *asset, con
             if (result == AU_OK && (_stricmp(digest, asset->sha256) ||
                 (asset->size && asset->size != info.nFileSizeLow))) result = AU_ERR_HASH;
             if (result == AU_OK)
-                result = x64_executable(file) ? check_file_version(path, version) : AU_ERR_NO_ASSET;
+                result = native_executable(file) ? check_file_version(path, version) : AU_ERR_NO_ASSET;
         }
         CloseHandle(file);
     }

@@ -3,7 +3,6 @@
 #include "update_restart.h"
 #include <commctrl.h>
 #include <shellapi.h>
-#include <win_autoupdate.h>
 
 App app;
 static const wchar_t main_class[] = L"Hunlongyu.ColorPicker.Panel";
@@ -157,7 +156,7 @@ static void tray_menu(void) {
         start_update(true);
         break;
     case TRAY_EXIT:
-        PostMessageW(app.window, WM_CLOSE, 0, 0);
+        PostMessageW(app.window, MSG_EXIT, 0, 0);
         break;
     }
 }
@@ -244,8 +243,13 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         update_progress();
         return 0;
     case WM_CLOSE:
+    case MSG_EXIT:
         cancel_picker();
-        if (update_close())
+        if (msg == WM_CLOSE && app.settings)
+            panel_set_settings(false);
+        else if (msg == WM_CLOSE && app.close_to_tray)
+            ShowWindow(hwnd, SW_HIDE);
+        else if (update_close())
             DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY: {
@@ -261,7 +265,7 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
     }
     }
     LRESULT result;
-    if (panel_ready && panel_message(msg, w, l, &result))
+    if (panel_ready && panel_message(hwnd, msg, w, l, &result))
         return result;
     return DefWindowProcW(hwnd, msg, w, l);
 }
