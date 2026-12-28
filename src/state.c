@@ -121,6 +121,8 @@ bool load_settings(void) {
     wcscpy(app.ini, exe);
     load_appearance();
     app.auto_update = GetPrivateProfileIntW(L"settings", L"autoUpdate", 1, exe) != 0;
+    app.silent_update = GetPrivateProfileIntW(L"settings", L"silentUpdate", 1, exe) != 0;
+    app.last_update_check = GetPrivateProfileIntW(L"settings", L"lastUpdateCheck", 0, exe);
     GetPrivateProfileStringW(L"settings", L"shortcut", L"F2", app.hotkey, 64, exe);
     GetPrivateProfileStringW(L"settings", L"format", L"HEX", setting, 128, exe);
     for (int i = 0; i < FORMAT_COUNT; i++)
@@ -150,17 +152,17 @@ bool load_settings(void) {
     return true;
 }
 
-static void persist(const wchar_t *section, const wchar_t *key, const wchar_t *value) {
-    if (!WritePrivateProfileStringW(section, key, value, app.ini))
+static void persist(const wchar_t *section, const wchar_t *key, const wchar_t *value, bool report_error) {
+    if (!WritePrivateProfileStringW(section, key, value, app.ini) && report_error)
         MessageBoxW(
             app.window,
             tr(L"无法写入同目录的 color-picker.ini。", L"Could not write color-picker.ini beside the executable."),
             L"Color Picker", MB_ICONERROR);
 }
 void save_option(const wchar_t *key, const wchar_t *value) {
-    persist(L"settings", key, value);
+    persist(L"settings", key, value, true);
 }
-void save_history(void) {
+void save_history(bool report_error) {
     wchar_t list[HISTORY_MAX * 8 + 1] = L"", hex[96];
     for (int i = 0; i < app.count; i++) {
         color_text(app.history[i], HEX, hex);
@@ -168,7 +170,7 @@ void save_history(void) {
             wcscat(list, L",");
         wcscat(list, hex);
     }
-    persist(L"history", L"colors", list);
+    persist(L"history", L"colors", list, report_error);
 }
 void refresh_value(void) {
     wchar_t text[96] = L"";
@@ -178,57 +180,48 @@ void refresh_value(void) {
     InvalidateRect(app.window, NULL, FALSE);
 }
 void remember_color(COLORREF c) {
+    /* A pick can also commit a new format chosen with C. Apply its limit
+       before reordering so the new color is always at the front. */
+    int limit = panel_history_capacity();
+    app.count = min(app.count, limit);
     int i = 0;
     while (i < app.count && app.history[i] != c)
         i++;
-    panel_animate_history(i);
-    if (i == app.count && app.count < HISTORY_MAX)
-        app.count++;
-    if (i == HISTORY_MAX)
-        i--;
-    memmove(app.history + 1, app.history, (size_t)i * sizeof(c));
+    int next_count = min(app.count + (i == app.count), limit);
+    panel_animate_history(i, next_count);
+    app.count = next_count;
+    memmove(app.history + 1, app.history, (size_t)min(i, next_count - 1) * sizeof(c));
     app.history[0] = app.color = c;
     app.has_color = true;
     refresh_value();
     panel_refresh();
-    save_history();
+    save_history(true);
     copy_value();
 }
-void copy_value(void) {
-    const char *value = panel_value();
-    int length = MultiByteToWideChar(CP_UTF8, 0, value, -1, NULL, 0);
-    wchar_t *text = length > 1 ? malloc((size_t)length * sizeof(wchar_t)) : NULL;
-    if (text) {
-        MultiByteToWideChar(CP_UTF8, 0, value, -1, text, length);
-        copy_text(text);
-        free(text);
-    }
-}
-void copy_text(const wchar_t *value) {
-    size_t count = wcslen(value);
-    if (!count)
-        return;
-    HGLOBAL data = GlobalAlloc(GMEM_MOVEABLE, (count + 1) * sizeof(wchar_t));
+bool copy_text(const char *value) {
+    int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value, -1, NULL, 0);
+    if (length <= 1)
+        return false;
+    HGLOBAL data = GlobalAlloc(GMEM_MOVEABLE, (size_t)length * sizeof(wchar_t));
     if (!data)
-        return;
+        return false;
     wchar_t *text = GlobalLock(data);
-    if (text) {
-        memcpy(text, value, (count + 1) * sizeof(wchar_t));
-        GlobalUnlock(data);
+    bool converted = text && MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value, -1, text, length) == length;
+    if (text) GlobalUnlock(data);
+    if (converted) {
         for (int i = 0; i < 5; i++) {
             if (OpenClipboard(app.window)) {
-                if (EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, data))
-                    data = NULL;
+                bool copied = EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, data);
                 CloseClipboard();
+                if (copied) return true; /* Windows owns data now. */
                 break;
             }
             Sleep(5);
         }
     }
-    if (data) {
-        GlobalFree(data);
-        MessageBeep(MB_ICONWARNING);
-    }
+    GlobalFree(data);
+    MessageBeep(MB_ICONWARNING);
+    return false;
 }
 
 static UINT key_code(const wchar_t *s) {
@@ -252,7 +245,6 @@ static UINT key_code(const wchar_t *s) {
             return named[i].vk;
     return 0;
 }
-static int registered_id;
 bool set_hotkey(const wchar_t *text, bool persist_key) {
     wchar_t input[64];
     if (!*text || wcslen(text) >= ARRAYSIZE(input))
@@ -282,14 +274,14 @@ bool set_hotkey(const wchar_t *text, bool persist_key) {
     if (!vk)
         return false;
     static UINT current_mods, current_vk;
-    if (registered_id && mods == current_mods && vk == current_vk)
+    if (app.hotkey_id && mods == current_mods && vk == current_vk)
         return true;
-    int new_id = registered_id == 1 ? 2 : 1;
+    int new_id = app.hotkey_id == 1 ? 2 : 1;
     if (!RegisterHotKey(app.window, new_id, mods, vk))
         return false;
-    if (registered_id)
-        UnregisterHotKey(app.window, registered_id);
-    registered_id = new_id;
+    if (app.hotkey_id)
+        UnregisterHotKey(app.window, app.hotkey_id);
+    app.hotkey_id = new_id;
     current_mods = mods;
     current_vk = vk;
     if (persist_key) {

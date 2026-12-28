@@ -8,7 +8,7 @@
 #error The release asset targets Windows x64.
 #endif
 
-enum { PANEL_WIDTH = 372, PANEL_MIN_WIDTH = 260, PANEL_HEIGHT = 129, PANEL_COMPACT_HEIGHT = 84,
+enum { PANEL_WIDTH = 372, PANEL_MIN_WIDTH = 208, PANEL_HEIGHT = 129, PANEL_COMPACT_HEIGHT = 84,
        SETTINGS_HEIGHT = 632, UPDATE_HEIGHT = 488, HISTORY_MAX = 12 };
 enum Format { HEX, HSL, RGB_FORMAT, CMYK, HWB, FORMAT_COUNT };
 enum Language { LANGUAGE_SYSTEM, LANGUAGE_ZH, LANGUAGE_EN };
@@ -18,8 +18,9 @@ typedef struct {
     HINSTANCE instance;
     HWND window;
     UINT dpi;
-    bool english, dark, auto_update, settings, update_view, has_color, registered;
-    int format, default_format, count;
+    UINT last_update_check;
+    bool english, dark, auto_update, silent_update, settings, update_view, has_color;
+    int format, default_format, count, hotkey_id;
     int language, theme;
     COLORREF color, history[HISTORY_MAX];
     wchar_t hotkey[64], ini[MAX_PATH];
@@ -34,16 +35,18 @@ static inline int px(int dip) {
 }
 void color_text(COLORREF color, int format, wchar_t out[96]);
 bool load_settings(void);
+bool startup_enabled(void);
+LSTATUS set_startup(bool enable);
 bool refresh_appearance(void);
 void set_language(int language);
 void set_theme(int theme);
-void save_history(void);
+void save_history(bool report_error);
 void save_option(const wchar_t *key, const wchar_t *value);
 void remember_color(COLORREF color);
 bool set_hotkey(const wchar_t *text, bool persist);
 void refresh_value(void);
 void copy_value(void);
-void copy_text(const wchar_t *text);
+bool copy_text(const char *utf8);
 void panel_set_value(const wchar_t *text);
 const char *panel_value(void);
 bool panel_init(void);
@@ -53,11 +56,12 @@ int panel_height(void);
 int panel_width(void);
 void panel_open_updates(void);
 void panel_update_changed(void);
-void panel_animate_history(int previous_index);
+int panel_history_capacity(void);
+void panel_animate_history(int previous_index, int next_count);
 void panel_destroy(void);
 bool panel_message(UINT message, WPARAM w, LPARAM l, LRESULT *result);
 void start_picker(void);
-void cycle_picker_format(void);
+void picker_key(UINT key);
 bool picker_active(void);
 void cancel_picker(void);
 void show_panel(void);
@@ -73,6 +77,11 @@ typedef struct {
 const UpdateInfo *update_info(void);
 const wchar_t *update_status(void);
 bool update_has_notice(void);
+bool update_can_view(void);
+bool silent_updates_enabled(void);
+void set_auto_update(bool enabled);
+void set_silent_update(bool enabled);
+UINT update_check_delay(void);
 void start_update(bool manual);
 void update_finished(void);
 void update_progress(void);
@@ -80,4 +89,5 @@ void update_action(void);
 void update_destroy(void);
 bool update_busy(void);
 bool update_close(void);
+void update_shutdown(void);
 #endif

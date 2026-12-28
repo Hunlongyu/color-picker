@@ -1,17 +1,19 @@
 #include <windows.h>
 #include <stdio.h>
 #include <wchar.h>
-#include <win_autoupdate.h>
+#include "update_restart.h"
+
+static int mark(const char *name) {
+    FILE *marker = fopen(name, "wb");
+    if (!marker) return 1;
+    fputs("ok", marker);
+    return fclose(marker) != 0;
+}
+
 int wmain(int argc, wchar_t **argv) {
-    au_wait_for_predecessor_w(argc, argv, 10000);
-    wchar_t path[MAX_PATH + 8];
-    DWORD length = GetModuleFileNameW(NULL, path, MAX_PATH);
-    if (!length || length >= MAX_PATH) return 1;
-    wcscpy(path + length, L".old");
-    if (!DeleteFileW(path)) return 2;
-    FILE *marker = fopen("restarted.txt", "wb");
-    if (!marker) return 3;
-    fputs("replacement started; predecessor exited; backup cleaned", marker);
-    fclose(marker);
-    return 0;
+    enum LaunchMode mode = resolve_launch_mode(argc, argv);
+    if (mode == LAUNCH_CLEANUP) return mark("cleanup-only.txt");
+    if (mode == LAUNCH_RESTART) return mark("restarted.txt");
+    if (mode == LAUNCH_STARTUP) return 1;
+    return mark("next-launch.txt");
 }

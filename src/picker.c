@@ -97,13 +97,6 @@ static void move_lens(int x, int y) {
     pick.point = next;
     request_frame();
 }
-void cycle_picker_format(void) {
-    if (!pick.ready)
-        return;
-    pick.format = (pick.format + 1) % FORMAT_COUNT;
-    pick.show_value = true;
-    request_frame();
-}
 static void compose_frame(void) {
     HDC dc = pick.frame;
     RECT desktop = {0, 0, pick.width, pick.height}, old;
@@ -185,6 +178,22 @@ static void accept_color(int x, int y) {
     app.format = format;
     remember_color(color);
 }
+/* A bare C or arrow registered for activation arrives as WM_HOTKEY at the
+   panel instead of WM_KEYDOWN at the lens. Both routes use the same action. */
+void picker_key(UINT key) {
+    if (!pick.ready) return;
+    if (key == 'C') {
+        pick.format = (pick.format + 1) % FORMAT_COUNT;
+        pick.show_value = true;
+        request_frame();
+    } else if (key >= VK_LEFT && key <= VK_DOWN) {
+        POINT p;
+        if (GetCursorPos(&p) &&
+            SetCursorPos(p.x + (key == VK_RIGHT) - (key == VK_LEFT), p.y + (key == VK_DOWN) - (key == VK_UP)) &&
+            cursor_point(&p))
+            move_lens(p.x, p.y);
+    }
+}
 static LRESULT CALLBACK picker_proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
     switch (msg) {
     case WM_CREATE:
@@ -224,15 +233,8 @@ static LRESULT CALLBACK picker_proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         else if (w == VK_RETURN) {
             cursor_point(&pick.point);
             accept_color(pick.point.x, pick.point.y);
-        } else if (w == 'C' && !(l & (1L << 30))) {
-            cycle_picker_format();
-        } else if (w >= VK_LEFT && w <= VK_DOWN) {
-            POINT p;
-            if (GetCursorPos(&p) &&
-                SetCursorPos(p.x + (w == VK_RIGHT) - (w == VK_LEFT), p.y + (w == VK_DOWN) - (w == VK_UP)) &&
-                cursor_point(&p))
-                move_lens(p.x, p.y);
-        }
+        } else if (w != 'C' || !(l & (1L << 30)))
+            picker_key((UINT)w);
         return 0;
     case WM_ACTIVATEAPP:
         if (!w && pick.ready)

@@ -1,5 +1,6 @@
 #include "app.h"
 #include "icons.h"
+#include "update_restart.h"
 #include <commctrl.h>
 #include <shellapi.h>
 #include <win_autoupdate.h>
@@ -19,11 +20,20 @@ enum {
     TRAY_THEME_SYSTEM,
     TRAY_LIGHT,
     TRAY_DARK,
+    TRAY_STARTUP,
     TRAY_AUTO,
+    TRAY_SILENT,
     TRAY_CHECK,
     TRAY_EXIT
 };
-enum { TIMER_START = 1, TIMER_DAILY, TIMER_TRAY, TIMER_UPDATE_READY };
+enum { TIMER_START = 1, TIMER_DAILY, TIMER_TRAY, TIMER_UPDATE_READY, TIMER_HOTKEY };
+static void register_saved_hotkey(void) {
+    /* A second application can temporarily own the combination at sign-in.
+       Only retry the saved binding, never an invalid or rejected edit. */
+    SetLastError(ERROR_SUCCESS);
+    if (!set_hotkey(app.hotkey, false) && GetLastError() == ERROR_HOTKEY_ALREADY_REGISTERED)
+        SetTimer(app.window, TIMER_HOTKEY, 2000, NULL);
+}
 static NOTIFYICONDATAW tray_data(void) {
     HICON original = LoadIconW(app.instance, MAKEINTRESOURCEW(1));
     if (update_has_notice() && !update_icon) update_icon = icon_update_badge(original);
@@ -33,7 +43,8 @@ static NOTIFYICONDATAW tray_data(void) {
                          .uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE,
                          .uCallbackMessage = MSG_TRAY,
                          .hIcon = update_has_notice() && update_icon ? update_icon : original};
-    wcscpy(n.szTip, update_has_notice() ? tr(L"Color Picker · 有可用更新，点击查看", L"Color Picker · Update available. Click to view")
+    wcscpy(n.szTip, !app.hotkey_id ? tr(L"Color Picker · 快捷键不可用，请检查设置", L"Color Picker · Shortcut unavailable. Check settings.")
+                  : update_has_notice() ? tr(L"Color Picker · 更新已就绪，点击查看", L"Color Picker · Update ready. Click to view")
                                        : tr(L"Color Picker 取色器", L"Color Picker"));
     return n;
 }
@@ -66,6 +77,7 @@ void show_panel(void) {
 }
 static void tray_menu(void) {
     sync_system_appearance();
+    bool startup = startup_enabled();
     HMENU menu = CreatePopupMenu(), lang = CreatePopupMenu(), theme = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, IsWindowVisible(app.window) ? TRAY_HIDE : TRAY_SHOW,
                 IsWindowVisible(app.window) ? tr(L"隐藏界面", L"Hide panel") : tr(L"显示界面", L"Show panel"));
@@ -81,12 +93,14 @@ static void tray_menu(void) {
     AppendMenuW(theme, MF_STRING, TRAY_DARK, tr(L"深色", L"Dark"));
     CheckMenuRadioItem(theme, TRAY_THEME_SYSTEM, TRAY_DARK, TRAY_THEME_SYSTEM + app.theme, MF_BYCOMMAND);
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)theme, tr(L"主题", L"Theme"));
+    AppendMenuW(menu, MF_STRING | (startup ? MF_CHECKED : 0), TRAY_STARTUP,
+                tr(L"开机启动", L"Run at startup"));
     AppendMenuW(menu, MF_STRING | (app.auto_update ? MF_CHECKED : 0), TRAY_AUTO,
                 tr(L"自动检查更新", L"Automatically check for updates"));
+    AppendMenuW(menu, MF_STRING | (silent_updates_enabled() ? MF_CHECKED : 0) |
+                      (app.auto_update ? 0 : MF_GRAYED), TRAY_SILENT, tr(L"静默更新", L"Silent updates"));
     AppendMenuW(menu, MF_STRING, TRAY_CHECK,
-                update_has_notice() ? tr(L"查看更新", L"View update")
-                : update_busy() ? tr(L"正在检查…", L"Checking…")
-                              : tr(L"检查更新", L"Check for updates"));
+                update_can_view() ? tr(L"查看更新", L"View update") : tr(L"检查更新", L"Check for updates"));
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING, TRAY_EXIT, tr(L"退出软件", L"Quit"));
     POINT p;
@@ -119,12 +133,25 @@ static void tray_menu(void) {
         tray_update_changed();
         panel_refresh();
         break;
+    case TRAY_STARTUP: {
+        LSTATUS status = set_startup(!startup);
+        if (status != ERROR_SUCCESS) {
+            const wchar_t *message = status == ERROR_ALREADY_EXISTS
+                ? tr(L"已有其他启动命令使用此名称，请先关闭原来的开机启动。",
+                     L"Another startup command uses this name. Disable the original entry first.")
+                : status == ERROR_FILENAME_EXCED_RANGE
+                ? tr(L"程序路径过长，请将取色器移到较短的路径后重试。",
+                     L"The path is too long. Move Color Picker to a shorter path and try again.")
+                : tr(L"无法更改开机启动设置。", L"Could not change the startup setting.");
+            MessageBoxW(app.window, message, L"Color Picker", MB_ICONWARNING);
+        }
+        break;
+    }
     case TRAY_AUTO:
-        app.auto_update = !app.auto_update;
-        save_option(L"autoUpdate", app.auto_update ? L"1" : L"0");
-        if (app.auto_update)
-            start_update(false);
-        panel_refresh();
+        set_auto_update(!app.auto_update);
+        break;
+    case TRAY_SILENT:
+        set_silent_update(!app.silent_update);
         break;
     case TRAY_CHECK:
         start_update(true);
@@ -148,10 +175,11 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         if (w) sync_system_appearance();
         break;
     case WM_HOTKEY:
-        if (picker_active() && HIWORD(l) == 'C' && !(LOWORD(l) & (MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_WIN)))
-            cycle_picker_format();
-        else
+        if (!app.hotkey_id || w != (WPARAM)app.hotkey_id) return 0;
+        if (!picker_active())
             start_picker();
+        else if (!(LOWORD(l) & (MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_WIN)))
+            picker_key(HIWORD(l));
         return 0;
     case MSG_SHOW:
         show_panel();
@@ -187,8 +215,15 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         if (w == TIMER_START || w == TIMER_DAILY) {
             if (w == TIMER_START)
                 KillTimer(hwnd, TIMER_START);
-            if (app.auto_update)
-                start_update(false);
+            if (app.auto_update) start_update(false);
+            UINT delay = update_check_delay();
+            SetTimer(hwnd, TIMER_DAILY, delay ? delay : 24u * 60 * 60 * 1000, NULL);
+        } else if (w == TIMER_HOTKEY) {
+            if (app.hotkey_id || set_hotkey(app.hotkey, false)) {
+                KillTimer(hwnd, TIMER_HOTKEY);
+                tray_update_changed();
+                panel_refresh();
+            }
         } else if (w == TIMER_TRAY)
             add_tray();
         else if (w == TIMER_UPDATE_READY) {
@@ -214,6 +249,8 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
             DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY: {
+        if (app.hotkey_id) UnregisterHotKey(hwnd, app.hotkey_id);
+        app.hotkey_id = 0;
         if (tray_added) {
             NOTIFYICONDATAW n = tray_data();
             Shell_NotifyIconW(NIM_DELETE, &n);
@@ -234,16 +271,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR args, int show
     (void)show;
     int argc = 0;
     wchar_t **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    au_wait_for_predecessor_w(argc, argv, 10000);
-    bool restarted = false;
-    for (int i = 1; i < argc; i++)
-        if (!wcsncmp(argv[i], L"--au-wait-pid=", 14))
-            restarted = true;
+    enum LaunchMode launch = resolve_launch_mode(argc, argv);
     LocalFree(argv);
+    if (launch == LAUNCH_CLEANUP) return 0;
+    bool startup = launch == LAUNCH_STARTUP;
     HANDLE mutex = CreateMutexW(NULL, FALSE, L"Local\\Hunlongyu.ColorPicker.Portable");
     if (!mutex)
         return 1;
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (startup) {
+            CloseHandle(mutex);
+            return 0;
+        }
         HWND panel = NULL;
         for (int i = 0; i < 20 && !panel; i++) {
             panel = FindWindowW(main_class, NULL);
@@ -254,16 +293,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR args, int show
             PostMessageW(panel, MSG_SHOW, 0, 0);
         CloseHandle(mutex);
         return 0;
-    }
-    if (restarted) {
-        /* EXE mode leaves only <self>.old. The generic ZIP cleanup would also
-           remove a directory named _au_tmp in the user's portable folder. */
-        wchar_t backup[MAX_PATH + 4];
-        DWORD length = GetModuleFileNameW(NULL, backup, MAX_PATH);
-        if (length && length < MAX_PATH) {
-            wcscpy(backup + length, L".old");
-            DeleteFileW(backup);
-        }
     }
     app.instance = instance;
     if (!load_settings()) {
@@ -284,17 +313,20 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR args, int show
     app.dpi = GetDpiForSystem();
     RECT area;
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &area, 0);
-    int width = px(panel_width()), height = px(panel_height());
     app.window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, main_class, L"Color Picker",
-                                 WS_POPUP | WS_CLIPCHILDREN, (area.left + area.right - width) / 2,
-                                 (area.top + area.bottom - height) / 2, width, height, NULL, NULL, instance, NULL);
+                                 WS_POPUP | WS_CLIPCHILDREN, area.left, area.top, px(PANEL_WIDTH),
+                                 px(panel_height()), NULL, NULL, instance, NULL);
     if (!app.window || !panel_init()) {
         MessageBoxW(NULL, tr(L"无法初始化取色器界面。", L"Could not initialize the panel."), L"Color Picker",
                     MB_ICONERROR);
         return 1;
     }
+    /* The default format's width is known only after loading the UI font. */
+    SetWindowPos(app.window, NULL, (area.left + area.right - px(panel_width())) / 2,
+                 (area.top + area.bottom - px(panel_height())) / 2, 0, 0,
+                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     panel_ready = true;
-    app.registered = set_hotkey(app.hotkey, false);
+    register_saved_hotkey();
     panel_refresh();
     taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
     ChangeWindowMessageFilterEx(app.window, taskbar_created, MSGFLT_ALLOW, NULL);
@@ -302,9 +334,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR args, int show
     ChangeWindowMessageFilterEx(app.window, WM_SETTINGCHANGE, MSGFLT_ALLOW, NULL);
     ChangeWindowMessageFilterEx(app.window, WM_THEMECHANGED, MSGFLT_ALLOW, NULL);
     add_tray();
-    show_panel();
+    if (!startup) show_panel();
     SetTimer(app.window, TIMER_START, 2000, NULL);
-    SetTimer(app.window, TIMER_DAILY, 24u * 60 * 60 * 1000, NULL);
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
         TranslateMessage(&msg);
@@ -312,7 +343,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR args, int show
     }
     panel_destroy();
     if (update_icon) DestroyIcon(update_icon);
-    update_destroy();
+    update_shutdown();
     CloseHandle(mutex);
     return 0;
 }
